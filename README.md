@@ -1,0 +1,96 @@
+# qwen-vault
+
+Obsidian-style memory and subagents for a local Qwen model. Pure Python 3.11+ standard library, no installs.
+Works with any OpenAI-compatible server: Ollama, llama.cpp (`llama-server --jinja`), LM Studio, vLLM.
+
+## Quick start
+
+With Ollama (the default config):
+
+```
+ollama pull qwen3                    # or any Qwen tag with tool calling, e.g. qwen3:14b
+ollama pull nomic-embed-text         # optional, for semantic search; then set embed_model in config.toml
+git clone <this repo> && cd qwen-vault
+```
+
+Set `model` in `config.toml` to the tag `ollama list` shows. For parallel subagents, start Ollama with
+`OLLAMA_NUM_PARALLEL=4`. Other servers only need `base_url` changed (see the comments in `config.toml`).
+
+Then:
+
+```
+python -m qwen_vault chat            # chat with memory + subagents
+python -m qwen_vault run "task"      # one-shot
+python -m qwen_vault search "query"  # check what memory would be retrieved
+python -m qwen_vault index           # stats; builds embeddings if embed_model is set
+```
+
+Open `vault/` in Obsidian too if you like: it's just markdown, so graph view, backlinks and editing all work.
+
+## How context stays small
+
+Each request is built from:
+
+| Piece | Like Claude's | Cost |
+|---|---|---|
+| `vault/QWEN.md` | CLAUDE.md, always loaded | keep it short |
+| Skill list: name + one-line description | SKILL.md frontmatter | ~1 line per skill |
+| Full skill body, via `load_skill` | SKILL.md body, on demand | only when used |
+| Notes retrieved for the current message | (memory) | capped by `memory_budget_tokens` |
+| Rolling summary of older turns | auto-compaction | old turns archived to `vault/sessions/` |
+| Recent turns verbatim | | capped by `history_budget_tokens` |
+
+Retrieval: BM25 keyword match on title, tags, summary and body, plus a boost for notes `[[linked]]` to or from the
+top hits, plus cosine similarity if `embed_model` is set (e.g. `nomic-embed-text` in Ollama). Notes with
+`pinned: true` are always included. When a note is too big for the remaining budget, its `summary` is injected instead.
+
+## Subagents
+
+Qwen can't "hire" agents by itself, but it can call tools, so the harness gives it a `spawn_agent(task, context, skill)`
+tool. Calling it starts a separate Qwen chat on the same server with a **fresh context** (its own system prompt,
+the shared vault, no parent history), runs it to completion, and returns only its final report to the parent.
+
+- Several `spawn_agent` calls in one turn run in parallel (4 at a time).
+- `max_agent_depth` limits nesting (default 2: main, sub, sub-sub).
+- `subagent_mode = "subprocess"` runs each subagent as its own `python -m qwen_vault run` OS process instead of a thread.
+- Subagents share the vault, so they can leave detailed findings in notes and return just the note names.
+
+Note: parallel subagents only run in parallel if your server does (Ollama: `OLLAMA_NUM_PARALLEL`, llama.cpp: `--parallel`).
+
+## Tools the model gets
+
+`search_memory`, `read_note`, `write_note`, `load_skill`, `spawn_agent`. If your server returns Qwen's raw
+`<tool_call>{...}</tool_call>` text instead of parsed tool calls, the harness parses it itself. `<think>` blocks are
+stripped before they go into history, so reasoning doesn't eat the context window.
+
+## Vault layout
+
+```
+vault/
+  QWEN.md                 standing instructions (always loaded)
+  memory/*.md             facts, preferences, findings (frontmatter: title, tags, summary, pinned)
+  sessions/*.md           auto summaries of compacted conversation
+  skills/<name>/SKILL.md  frontmatter name + description; body loaded on demand
+  .index/                 embedding cache
+```
+
+## Benchmark: with vs without the vault
+
+```
+python -m qwen_vault bench
+```
+
+Runs the same scripted conversation twice against your model: once as a plain chat that resends the full
+history every turn, once through qwen-vault. The script plants a few facts, pads the chat with long answers,
+then asks recall questions. In the vault run, recall happens in a **new conversation**, so the only way to
+answer is from memory the model saved. It prints prompt tokens per turn, totals, the largest single prompt,
+time, and recall score, and writes everything to `bench-results.json`. The vault run uses a temporary copy of
+your vault. Options: `--mode plain|vault`, `--filler N` (more padding = bigger difference), `--script file.json`.
+
+## Chat commands
+
+`/remember <text>` save a note, `/search <q>` test retrieval, `/new` fresh conversation (memory kept), `/quit`.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

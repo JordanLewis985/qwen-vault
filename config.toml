@@ -1,0 +1,19 @@
+# Point this at your local server's OpenAI-compatible endpoint.
+#   Ollama:    http://localhost:11434/v1   model = "qwen3:14b" (whatever `ollama list` shows)
+#   llama.cpp: http://localhost:8080/v1    run llama-server with --jinja so tool calls work
+#   LM Studio: http://localhost:1234/v1
+#   vLLM:      http://localhost:8000/v1    --enable-auto-tool-choice --tool-call-parser hermes
+base_url = "http://localhost:11434/v1"
+api_key = "local"
+model = "Qwen4"
+embed_model = ""            # e.g. "nomic-embed-text" (Ollama) to add semantic search; empty = keyword + links only
+
+vault = "vault"
+context_tokens = 32768
+memory_budget_tokens = 4000   # retrieved notes injected per message
+history_budget_tokens = 8000  # beyond this, old turns are summarised into vault/sessions/
+
+max_agent_depth = 2           # main -> sub -> sub-sub
+max_tool_steps = 12
+subagent_mode = "inprocess"   # or "subprocess": each subagent is a separate `python -m qwen_vault run` process
+temperature = 0.6

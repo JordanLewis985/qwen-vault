@@ -1,0 +1,23 @@
+__pycache__/
+*.pyc
+.venv/
+vault/.index/
+vault/sessions/*.md
+vault/.obsidian/workspace*.json
+.DS_Store
+
+# Personal memory: Qwen writes your notes here. Only the starter notes are shared.
+vault/memory/*
+!vault/memory/About the user.md
+!vault/memory/Vault conventions.md
+
+# Bench output and local overrides
+bench-results*.json
+qv-bench-*/
+*.local.toml
+.env
+.env.*
+.claude/
+.idea/
+.vscode/
+Thumbs.db

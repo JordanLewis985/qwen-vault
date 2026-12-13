@@ -1,0 +1,48 @@
+"""Configuration: config.toml next to the vault, overridable by env vars."""
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+@dataclass
+class Config:
+    # Any OpenAI-compatible server works:
+    #   Ollama     http://localhost:11434/v1
+    #   llama.cpp  http://localhost:8080/v1   (llama-server --jinja)
+    #   LM Studio  http://localhost:1234/v1
+    #   vLLM       http://localhost:8000/v1   (--enable-auto-tool-choice --tool-call-parser hermes)
+    base_url: str = "http://localhost:11434/v1"
+    api_key: str = "local"
+    model: str = "qwen3"
+    embed_model: str = ""          # e.g. "nomic-embed-text"; empty = keyword search only
+    vault: str = "vault"
+    context_tokens: int = 32768    # the model's context window
+    memory_budget_tokens: int = 4000   # max tokens of retrieved notes injected per turn
+    history_budget_tokens: int = 8000  # older turns get summarised into the vault past this
+    max_agent_depth: int = 2       # subagents may spawn subagents this many levels deep
+    max_tool_steps: int = 12       # tool calls per turn before the agent must answer
+    subagent_mode: str = "inprocess"   # "inprocess" or "subprocess"
+    temperature: float = 0.6
+    extra: dict = field(default_factory=dict)
+
+
+def load_config(path: str | None = None) -> Config:
+    cfg = Config()
+    p = Path(path or os.environ.get("QV_CONFIG", "config.toml"))
+    if p.exists():
+        cfg.extra["_path"] = str(p.resolve())
+        data = tomllib.loads(p.read_text(encoding="utf-8"))
+        for k, v in data.items():
+            if hasattr(cfg, k):
+                setattr(cfg, k, v)
+            else:
+                cfg.extra[k] = v
+    for k in Config.__dataclass_fields__:
+        env = os.environ.get("QV_" + k.upper())
+        if env is not None:
+            cur = getattr(cfg, k)
+            setattr(cfg, k, type(cur)(env) if not isinstance(cur, dict) else cur)
+    return cfg
