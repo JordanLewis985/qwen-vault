@@ -6,6 +6,13 @@ Context per request (what the model actually sees):
              + retrieved vault notes relevant to the latest user message
   2. a rolling summary of older turns (older turns are archived to vault/sessions/)
   3. the recent turns verbatim
+
+Staying inside the context window (context_tokens):
+  - budgets for memory, history and tool results are scaled to the window, leaving reply_reserve_tokens free
+  - before every request the prompt size is checked; if it would overflow, older turns are compacted first,
+    and if it still won't fit the agent rolls over: it writes a handoff note to the current session note,
+    starts a new session (linked to the old one in the graph) seeded with the handoff summary, and carries on
+  - a reply cut off by the token limit (finish_reason "length") is continued automatically and stitched together
 """
 from __future__ import annotations
 
@@ -88,6 +95,22 @@ class Agent:
         self.rolling_summary = ""
         self.session_id = datetime.now().strftime("%Y-%m-%d %H%M") + "-" + uuid.uuid4().hex[:4]
         self.log = log or (lambda msg: print(msg, file=sys.stderr))
+        self.rollovers = 0
+
+    # ---------- token budgets (all derived from the real context window) ----------
+    @property
+    def usable_tokens(self) -> int:
+        """Prompt tokens we allow ourselves: the window minus room for the reply."""
+        c = self.cfg.context_tokens
+        return max(c // 2, c - self.cfg.reply_reserve_tokens)
+
+    def _budget(self, configured: int, share: float) -> int:
+        return max(256, min(configured, int(self.usable_tokens * share)))
+
+    def _est(self, messages: list[dict], tools: list[dict] | None = None) -> int:
+        """Estimated real prompt tokens, corrected by what the server has reported so far."""
+        raw = sum(approx_tokens(json.dumps(m)) for m in messages) + (approx_tokens(json.dumps(tools)) if tools else 0)
+        return int(raw * self.llm.token_ratio)
 
     def auto_prune(self) -> list[str]:
         """Archive notes unused for forget_after_days (called when a chat or top-level run starts)."""
@@ -114,7 +137,7 @@ class Agent:
             parts.append("# QWEN.md (standing instructions)\n" + qmd.read_text(encoding="utf-8"))
         if self.skills:
             parts.append("# Skills\n" + "\n".join(f"- {s.name}: {s.description}" for s in self.skills.values()))
-        mem = self.vault.context_for(query, self.cfg.memory_budget_tokens)
+        mem = self.vault.context_for(query, self._budget(self.cfg.memory_budget_tokens, 0.25))
         if mem:
             parts.append("# Memory (retrieved for this message)\n" + mem)
         if self.rolling_summary:
@@ -122,17 +145,20 @@ class Agent:
         return "\n\n".join(parts)
 
     # ---------- history compaction ----------
-    def _compact(self) -> None:
-        total = sum(approx_tokens(json.dumps(m)) for m in self.history)
-        if total <= self.cfg.history_budget_tokens or len(self.history) < 4:
-            return
+    def _compact(self, force: bool = False) -> bool:
+        """Summarise the older half of history into rolling_summary + the session note. True if it did."""
+        total = self._est(self.history)
+        if (not force and total <= self._budget(self.cfg.history_budget_tokens, 0.4)) or len(self.history) < 4:
+            return False
         # cut at a user message so tool calls/results stay paired
         cut = len(self.history) // 2
         while cut < len(self.history) and self.history[cut]["role"] != "user":
             cut += 1
+        if cut >= len(self.history):
+            return False  # no later user message to cut at (one long tool loop): rollover handles it
         old, self.history = self.history[:cut], self.history[cut:]
         transcript = "\n".join(f"{m['role']}: {m.get('content') or json.dumps(m.get('tool_calls'))}"[:2000]
-                               for m in old)
+                               for m in old)[-max(1000, self.usable_tokens // 2) * 4:]
         msg = self.llm.chat([{"role": "system", "content": "Summarise this conversation excerpt in under 200 words. "
                               "Keep decisions, facts, open tasks and note names."},
                              {"role": "user", "content": transcript}])
@@ -141,6 +167,77 @@ class Agent:
         self.vault.write(f"Session {self.session_id}", f"## {datetime.now():%H:%M}\n{summary}",
                          tags=["session"], summary="Conversation log", folder="sessions", append=True)
         self.log(f"[{self.name}] compacted {len(old)} messages into vault/sessions")
+        return True
+
+    def _summarise_for_handoff(self) -> str:
+        """Summary of the whole conversation so far, made to fit in a small request."""
+        room = max(1000, self.usable_tokens // 2) * 4  # characters of transcript we can send
+        lines = [f"{m['role']}: {m.get('content') or json.dumps(m.get('tool_calls'))}"[:1500] for m in self.history]
+        transcript = "\n".join(lines)[-room:]
+        prompt = [{"role": "system", "content":
+                   "You are handing this conversation over to a fresh context. Write a handoff in under 250 words: "
+                   "what the user wants, decisions and facts so far, note names involved, what was being done when "
+                   "the context filled up, and the open tasks / next step. Plain text."},
+                  {"role": "user", "content": ("Earlier summary:\n" + self.rolling_summary + "\n\n" if self.rolling_summary else "")
+                   + "Conversation:\n" + transcript}]
+        try:
+            msg = self.llm.chat(prompt)
+            text = THINK.sub("", msg.get("content") or "").strip()
+        except Exception as e:  # never lose the conversation because the summary call failed
+            self.log(f"[{self.name}] handoff summary failed ({e}); using the rolling summary")
+            text = ""
+        return text or self.rolling_summary or "(no summary available)"
+
+    def rollover(self, user_msg: str) -> None:
+        """The prompt can't fit even after compaction: save a handoff note, start a new session, keep going."""
+        old_id = self.session_id
+        summary = self._summarise_for_handoff()
+        tail = "\n".join(f"- {m['role']}: {m['content'][:300]}"
+                         for m in self.history[-8:] if m["role"] in ("user", "assistant") and m.get("content"))
+        self.vault.write(f"Session {old_id}", f"## {datetime.now():%H:%M} handoff (context full)\n{summary}\n\n"
+                         f"Last turns:\n{tail}\n", tags=["session"], summary="Conversation log",
+                         folder="sessions", append=True)
+        self.rollovers += 1
+        self.session_id = datetime.now().strftime("%Y-%m-%d %H%M") + "-" + uuid.uuid4().hex[:4]
+        self.vault.write(f"Session {self.session_id}", f"Continued from [[Session {old_id}]] after the context "
+                         f"window filled up.\n\n## Handoff\n{summary}\n", tags=["session"],
+                         summary="Conversation log", folder="sessions")
+        self.vault.link(f"Session {self.session_id}", f"Session {old_id}", "continues")
+        self.rolling_summary = summary[-4000:]
+        # the new session starts with just the message being answered (tool results from this turn are
+        # covered by the handoff summary; trimmed so the request is guaranteed to fit)
+        self.history = [{"role": "user", "content": self._clip(user_msg, 0.3)}]
+        self.log(f"[{self.name}] (context full, continued in a new session: Session {self.session_id})")
+
+    def _clip(self, text: str, share: float, keep_end: bool = False) -> str:
+        limit = int(self.usable_tokens * share / self.llm.token_ratio) * 4
+        if len(text) <= limit:
+            return text
+        if keep_end:  # a partial reply being continued: the model needs to see where it stopped
+            return f"[... {len(text) - limit} earlier characters not shown]\n" + text[-limit:]
+        return text[:limit] + f"\n[... cut {len(text) - limit} characters to fit the context window]"
+
+    def _fit(self, user_msg: str) -> list[dict]:
+        """Build the request, compacting or rolling over first so it fits in the window."""
+        rolled = False
+        while True:
+            messages = [{"role": "system", "content": self.system_prompt(user_msg)}] + self.history
+            if self._est(messages, self.tools()) <= self.usable_tokens:
+                return messages
+            if self._compact(force=True):
+                continue
+            if rolled or len(self.history) <= 1:
+                # one message is bigger than the window by itself (e.g. a huge paste): trim it
+                last = self.history[-1]
+                if last.get("content") and len(last["content"]) > 400:
+                    over = self._est(messages, self.tools()) - self.usable_tokens
+                    keep = max(400, len(last["content"]) - int(over / self.llm.token_ratio) * 4 - 400)
+                    last["content"] = (last["content"][:keep] + f"\n[... cut {len(last['content']) - keep} "
+                                       "characters to fit the context window]")
+                    messages = [{"role": "system", "content": self.system_prompt(user_msg)}] + self.history
+                return messages  # best effort if the system prompt alone is too big
+            self.rollover(user_msg)
+            rolled = True
 
     # ---------- tools ----------
     def run_tool(self, name: str, args: dict) -> str:
@@ -207,10 +304,12 @@ class Agent:
         self.history.append({"role": "user", "content": user_msg})
         self._compact()
         for _ in range(self.cfg.max_tool_steps):
-            messages = [{"role": "system", "content": self.system_prompt(user_msg)}] + self.history
+            messages = self._fit(user_msg)
             msg = self.llm.chat(messages, self.tools())
             content = THINK.sub("", msg.get("content") or "")
             calls = msg.get("tool_calls") or []
+            if msg.get("_finish") == "length" and not calls:
+                content = self._continue(user_msg, content)
             if not calls:  # fallback when the server doesn't parse Qwen's <tool_call> tags
                 for i, m in enumerate(TEXT_TOOL_CALL.findall(content)):
                     try:
@@ -238,5 +337,28 @@ class Agent:
                 results = list(ex.map(run, calls))
             for c, r in zip(calls, results):
                 self.history.append({"role": "tool", "tool_call_id": c.get("id", ""),
-                                     "name": c["function"]["name"], "content": r})
+                                     "name": c["function"]["name"], "content": self._clip(r, 0.25)})
         return "(stopped: too many tool steps)"
+
+    def _continue(self, user_msg: str, partial: str) -> str:
+        """The reply hit the token limit: ask for the rest and stitch the pieces together."""
+        text = partial
+        for i in range(self.cfg.max_continuations):
+            self.log(f"[{self.name}] reply cut off by the token limit; continuing ({i + 1})")
+            ask_more = {"role": "user", "content":
+                        "Your last reply was cut off. Continue exactly where it stopped, without repeating anything."}
+            self.history += [{"role": "assistant", "content": self._clip(text, 0.3, keep_end=True)}, ask_more]
+            before = self.rollovers
+            messages = self._fit(user_msg)
+            if self.rollovers != before:  # new session: give it the partial reply again so it can continue
+                self.history += [{"role": "assistant", "content": self._clip(text, 0.3, keep_end=True)}, ask_more]
+                messages = self._fit(user_msg)
+            msg = self.llm.chat(messages)
+            # drop the scaffolding so history holds one stitched reply
+            if len(self.history) >= 2 and self.history[-1] is ask_more:
+                del self.history[-2:]
+            more = THINK.sub("", msg.get("content") or "")
+            text = text + more
+            if msg.get("_finish") != "length":
+                break
+        return text

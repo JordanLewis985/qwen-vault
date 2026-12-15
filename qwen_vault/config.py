@@ -19,7 +19,10 @@ class Config:
     model: str = "qwen3"
     embed_model: str = ""          # e.g. "nomic-embed-text"; empty = keyword search only
     vault: str = "vault"
-    context_tokens: int = 32768    # the model's context window
+    context_tokens: int = 32768    # the model's context window: MUST match the server (Ollama: OLLAMA_CONTEXT_LENGTH)
+    reply_reserve_tokens: int = 4096   # kept free in the window for the model's reply
+    max_reply_tokens: int = 0      # sent as max_tokens if > 0; 0 = server default
+    max_continuations: int = 4     # a reply cut off by the token limit is continued up to this many times
     memory_budget_tokens: int = 4000   # max tokens of retrieved notes injected per turn
     history_budget_tokens: int = 8000  # older turns get summarised into the vault past this
     max_agent_depth: int = 2       # subagents may spawn subagents this many levels deep

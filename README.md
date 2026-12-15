@@ -43,7 +43,7 @@ Each request is built from:
 | Full skill body, via `load_skill` | SKILL.md body, on demand | only when used |
 | Notes retrieved for the current message | (memory) | capped by `memory_budget_tokens` |
 | Rolling summary of older turns | auto-compaction | old turns archived to `vault/sessions/` |
-| Recent turns verbatim | | capped by `history_budget_tokens` |
+| Recent turns verbatim | | capped by `history_budget_tokens`; rolls over to a new session if the window fills |
 
 Retrieval: SQLite FTS5 (BM25, stemmed) over title, tags, summary and body, plus cosine similarity if
 `embed_model` is set (e.g. `nomic-embed-text` in Ollama). Then NetworkX spreads each top hit's score to notes
@@ -70,6 +70,35 @@ becomes a NetworkX `DiGraph` used for retrieval, `related_notes`, and `python -m
 
 Indexing is incremental: only files whose modified time changed are re-parsed. Delete `.index/` any time to
 rebuild from the markdown (you'd lose `relation` edges, so back up `vault.db` if you rely on them).
+
+## Long chats: no manual restarts
+
+You never need to start a new chat because the old one is full. Every request is checked against
+`context_tokens` (minus `reply_reserve_tokens` kept free for the answer) before it is sent:
+
+1. **Compaction.** Once recent turns pass `history_budget_tokens`, the older half is summarised into a
+   rolling summary and appended to the session note in `vault/sessions/`.
+2. **Rollover.** If the prompt still won't fit (usually one turn with lots of tool results), the agent writes a
+   handoff to the current session note (what you want, decisions, open tasks, last few turns), starts a new
+   session note linked to the old one (`[[Session ...]]` plus a `continues` edge in the graph), and carries on
+   with your message in a fresh context seeded with that handoff. You see one line:
+   `(context full, continued in a new session: Session ...)`.
+3. **Cut-off replies.** If a reply stops because it hit the token limit (`finish_reason: length`), the agent asks
+   Qwen to continue where it stopped and stitches the pieces into one answer (up to `max_continuations` times).
+
+Memory is unaffected by any of this: notes live in the vault, not the chat, and the notes relevant to each
+message are retrieved fresh every time, in the old session or the new one. The only thing a rollover drops is
+the verbatim recent turns, and those are replaced by the handoff summary. The old session notes stay searchable
+(and age out after `forget_after_days`, see below).
+
+Budgets for retrieved notes, history and tool results are capped to a share of the window, so small windows
+work too. Token counts are estimated, then corrected using the numbers your server reports.
+
+**Set the window to match your server.** Ollama uses 4096 tokens by default on GPUs with under 24 GB of VRAM,
+whatever the model supports, and silently drops the start of longer prompts. Either start Ollama with a bigger
+window (Windows: `setx OLLAMA_CONTEXT_LENGTH 32768`, then restart Ollama; or the context slider in the Ollama
+app) or set `context_tokens = 4096` in `config.toml`. If the server reports far fewer prompt tokens than were
+sent, qwen-vault prints a warning telling you so.
 
 ## Forgetting
 

@@ -9,7 +9,10 @@ model = "Qwen4"
 embed_model = ""            # e.g. "nomic-embed-text" (Ollama) to add semantic search; empty = keyword + links only
 
 vault = "vault"
-context_tokens = 32768
+context_tokens = 32768        # MUST match the server's window. Ollama defaults to 4096 on GPUs under 24 GB:
+                              # set OLLAMA_CONTEXT_LENGTH=32768 before starting Ollama, or lower this to 4096
+reply_reserve_tokens = 4096   # kept free for the reply; prompts are trimmed/compacted/rolled over to fit the rest
+max_continuations = 4         # a reply cut off at the token limit is continued automatically this many times
 memory_budget_tokens = 4000   # retrieved notes injected per message
 history_budget_tokens = 8000  # beyond this, old turns are summarised into vault/sessions/
 
