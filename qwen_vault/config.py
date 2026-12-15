@@ -16,7 +16,7 @@ class Config:
     #   vLLM       http://localhost:8000/v1   (--enable-auto-tool-choice --tool-call-parser hermes)
     base_url: str = "http://localhost:11434/v1"
     api_key: str = "local"
-    model: str = "qwen3"
+    model: str = "huihui_ai/Qwen4-abliterated:35b-a3b-UD-IQ1_S"
     embed_model: str = ""          # e.g. "nomic-embed-text"; empty = keyword search only
     vault: str = "vault"
     context_tokens: int = 32768    # the model's context window: MUST match the server (Ollama: OLLAMA_CONTEXT_LENGTH)

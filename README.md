@@ -4,18 +4,30 @@ Obsidian-style memory and subagents for a local Qwen model. Notes are plain mark
 graph live in SQLite and are traversed with NetworkX. Python 3.11+, one dependency: `pip install -r requirements.txt`.
 Works with any OpenAI-compatible server: Ollama, llama.cpp (`llama-server --jinja`), LM Studio, vLLM.
 
+What you get:
+
+- a markdown memory vault with a SQLite + NetworkX note graph, retrieved fresh for every message
+- forgetting: notes nobody uses are archived (never deleted) and can be restored
+- seamless long chats: old turns are compacted, a full context rolls over to a new session automatically, and
+  replies cut off at the token limit are continued
+- subagents, in parallel, for tasks that split up
+- a local web chat UI (`python -m qwen_vault web`) next to the terminal chat
+
 ## Quick start
 
 With Ollama (the default config):
 
 ```
-ollama pull qwen3                    # or any Qwen tag with tool calling, e.g. qwen3:14b
+ollama pull huihui_ai/Qwen4-abliterated:35b-a3b-UD-IQ1_S   # the default in config.toml; any Qwen tag with tool calling works
 ollama pull nomic-embed-text         # optional, for semantic search; then set embed_model in config.toml
 git clone <this repo> && cd qwen-vault
 pip install -r requirements.txt     # networkx
 ```
 
-Set `model` in `config.toml` to the tag `ollama list` shows. For parallel subagents, start Ollama with
+Ollama's default context window is 4096 tokens on GPUs under 24 GB, so set `OLLAMA_CONTEXT_LENGTH` (e.g.
+`setx OLLAMA_CONTEXT_LENGTH 16384`, then restart Ollama) and set `context_tokens` in `config.toml` to the same number.
+
+To use another model, set `model` in `config.toml` to the tag `ollama list` shows. For parallel subagents, start Ollama with
 `OLLAMA_NUM_PARALLEL=4`. Other servers only need `base_url` changed (see the comments in `config.toml`).
 
 Then:

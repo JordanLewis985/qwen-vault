@@ -1,11 +1,11 @@
 # Point this at your local server's OpenAI-compatible endpoint.
-#   Ollama:    http://localhost:11434/v1   model = "qwen3:14b" (whatever `ollama list` shows)
+#   Ollama:    http://localhost:11434/v1   model = "huihui_ai/Qwen4-abliterated:35b-a3b-UD-IQ1_S" (whatever `ollama list` shows)
 #   llama.cpp: http://localhost:8080/v1    run llama-server with --jinja so tool calls work
 #   LM Studio: http://localhost:1234/v1
 #   vLLM:      http://localhost:8000/v1    --enable-auto-tool-choice --tool-call-parser hermes
 base_url = "http://localhost:11434/v1"
 api_key = "local"
-model = "Qwen4"
+model = "huihui_ai/Qwen4-abliterated:35b-a3b-UD-IQ1_S"
 embed_model = ""            # e.g. "nomic-embed-text" (Ollama) to add semantic search; empty = keyword + links only
 
 vault = "vault"
