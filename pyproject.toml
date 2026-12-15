@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qwen-vault"
+version = "0.2.0"
+description = "Obsidian-style markdown memory (SQLite + NetworkX graph) and subagents for a local Qwen model"
+requires-python = ">=3.11"
+dependencies = ["networkx>=3.0"]
+license = {text = "MIT"}
+
+[project.scripts]
+qwen-vault = "qwen_vault.cli:main"
+
+[tool.setuptools]
+packages = ["qwen_vault"]

@@ -30,7 +30,9 @@ BASE_RULES = """You are a local assistant with a long-term memory vault of markd
 - For a big or separable subtask (research, reading many notes, drafting a section), call spawn_agent.
   A subagent starts with a fresh context, does the work, and returns only a short report, which keeps your
   own context small. Give it everything it needs in `task` and `context`; it cannot see this conversation.
-  Several spawn_agent calls in one turn run in parallel."""
+  Several spawn_agent calls in one turn run in parallel.
+- Notes form a graph. Use related_notes to explore around a note, and link_notes to record how two notes
+  relate (e.g. "decided_by", "part_of", "contradicts") without editing either note."""
 
 SUBAGENT_RULES = """You are a subagent. You were given one task by a parent agent and cannot talk to the user.
 Do the task using your tools, then reply with a concise final report (under ~300 words) containing only
@@ -51,6 +53,11 @@ TOOLS = {
                        {"title": S, "body": S, "summary": S, "tags": {"type": "array", "items": S},
                         "append": {"type": "boolean", "description": "Append to an existing note instead of replacing it"}},
                        ["title", "body"]),
+    "related_notes": tool("related_notes", "List notes connected to a note in the memory graph (up to 2 hops) and how.",
+                          {"name": S, "depth": {"type": "integer"}}, ["name"]),
+    "link_notes": tool("link_notes", "Record a typed relationship between two existing notes in the memory graph.",
+                       {"src": S, "dst": S, "relation": {"type": "string", "description": "e.g. related, part_of, decided_by, contradicts"}},
+                       ["src", "dst"]),
     "load_skill": tool("load_skill", "Load the full instructions of a skill by name.", {"name": S}, ["name"]),
     "spawn_agent": tool("spawn_agent", "Run a subtask in a separate Qwen chat with a fresh context; returns its final report.",
                         {"task": {"type": "string", "description": "What to do and what to report back"},
@@ -77,7 +84,7 @@ class Agent:
 
     # ---------- prompt assembly ----------
     def tools(self) -> list[dict]:
-        names = ["search_memory", "read_note", "write_note", "load_skill"]
+        names = ["search_memory", "read_note", "write_note", "related_notes", "link_notes", "load_skill"]
         if self.depth < self.cfg.max_agent_depth:
             names.append("spawn_agent")
         return [TOOLS[n] for n in names]
@@ -127,8 +134,13 @@ class Agent:
                 n = self.vault.get(args["name"])
                 if not n:
                     return f"No note named {args['name']!r}."
-                back = sorted(self.vault.backlinks.get(n.name, []))
-                return n.render() + (f"\nBacklinks: {', '.join('[['+b+']]' for b in back)}" if back else "")
+                rel = self.vault.related(n.name, depth=1)
+                return n.render() + (f"\nConnected: {', '.join(f'[[{o}]] ({how})' for o, _, how in rel)}" if rel else "")
+            if name == "related_notes":
+                rel = self.vault.related(args["name"], depth=min(int(args.get("depth") or 2), 3))
+                return "\n".join(f"- [[{o}]] {d} hop(s), {how}" for o, d, how in rel) or "No connected notes."
+            if name == "link_notes":
+                return self.vault.link(args["src"], args["dst"], args.get("relation") or "related")
             if name == "write_note":
                 n = self.vault.write(args["title"], args["body"], args.get("tags"), args.get("summary", ""),
                                      append=bool(args.get("append")))

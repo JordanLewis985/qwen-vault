@@ -21,3 +21,8 @@ qv-bench-*/
 .idea/
 .vscode/
 Thumbs.db
+
+# pip install -e . artifacts
+*.egg-info/
+build/
+dist/

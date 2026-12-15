@@ -4,6 +4,7 @@
   python -m qwen_vault run "task"           one-shot (also how subprocess subagents run)
   python -m qwen_vault search "query"       test retrieval
   python -m qwen_vault index                rebuild index / embeddings, print stats
+  python -m qwen_vault graph [--export f]   graph stats; export to .graphml/.gexf/.json for other tools
   python -m qwen_vault bench                compare plain chat vs vault on the same conversation
 """
 from __future__ import annotations
@@ -26,6 +27,7 @@ def main() -> None:
     r = sp.add_parser("run"); r.add_argument("task", help="task text, or - for stdin"); r.add_argument("--depth", type=int, default=0)
     s = sp.add_parser("search"); s.add_argument("query")
     sp.add_parser("index")
+    g = sp.add_parser("graph"); g.add_argument("--export", help="write the graph to .graphml, .gexf or .json")
     a = ap.parse_args()
     cfg = load_config(a.config)
 
@@ -38,12 +40,26 @@ def main() -> None:
             print(f"{s_:6.2f}  [[{n.name}]]  {n.summary[:100]}")
     elif a.cmd == "index":
         agent = Agent(cfg)
-        v = agent.vault
-        print(f"{len(v.notes)} notes, {sum(len(n.links) for n in v.notes.values())} links, "
-              f"{len(agent.skills)} skills, embeddings: {len(v._emb) or 'off'}")
+        st = agent.vault.stats()
+        print(f"{st['notes']} notes, edges {st['edges']}, {len(agent.skills)} skills, "
+              f"embeddings: {st['embeddings'] or 'off'}  (index: {agent.vault.root / '.index' / 'vault.db'})")
+    elif a.cmd == "graph":
+        import json as _json
+        import networkx as nx
+        v = Agent(cfg).vault
+        print(_json.dumps(v.stats(), indent=2))
+        if a.export:
+            g = v.graph
+            if a.export.endswith(".gexf"):
+                nx.write_gexf(g, a.export)
+            elif a.export.endswith(".json"):
+                open(a.export, "w").write(_json.dumps(nx.node_link_data(g, edges="edges"), indent=1))
+            else:
+                nx.write_graphml(g, a.export)
+            print(f"wrote {a.export}")
     else:
         agent = Agent(cfg)
-        print(f"qwen-vault | model {cfg.model} @ {cfg.base_url} | {len(agent.vault.notes)} notes | "
+        print(f"qwen-vault | model {cfg.model} @ {cfg.base_url} | {len(agent.vault.names())} notes | "
               "/remember <text>, /search <q>, /new, /quit")
         while True:
             try:

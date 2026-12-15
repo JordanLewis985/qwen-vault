@@ -1,6 +1,7 @@
 # qwen-vault
 
-Obsidian-style memory and subagents for a local Qwen model. Pure Python 3.11+ standard library, no installs.
+Obsidian-style memory and subagents for a local Qwen model. Notes are plain markdown; the index and the note
+graph live in SQLite and are traversed with NetworkX. Python 3.11+, one dependency: `pip install -r requirements.txt`.
 Works with any OpenAI-compatible server: Ollama, llama.cpp (`llama-server --jinja`), LM Studio, vLLM.
 
 ## Quick start
@@ -11,6 +12,7 @@ With Ollama (the default config):
 ollama pull qwen3                    # or any Qwen tag with tool calling, e.g. qwen3:14b
 ollama pull nomic-embed-text         # optional, for semantic search; then set embed_model in config.toml
 git clone <this repo> && cd qwen-vault
+pip install -r requirements.txt     # networkx
 ```
 
 Set `model` in `config.toml` to the tag `ollama list` shows. For parallel subagents, start Ollama with
@@ -23,6 +25,7 @@ python -m qwen_vault chat            # chat with memory + subagents
 python -m qwen_vault run "task"      # one-shot
 python -m qwen_vault search "query"  # check what memory would be retrieved
 python -m qwen_vault index           # stats; builds embeddings if embed_model is set
+python -m qwen_vault graph --export vault.graphml   # graph stats, export for Gephi/yEd/NetworkX
 ```
 
 Open `vault/` in Obsidian too if you like: it's just markdown, so graph view, backlinks and editing all work.
@@ -40,9 +43,30 @@ Each request is built from:
 | Rolling summary of older turns | auto-compaction | old turns archived to `vault/sessions/` |
 | Recent turns verbatim | | capped by `history_budget_tokens` |
 
-Retrieval: BM25 keyword match on title, tags, summary and body, plus a boost for notes `[[linked]]` to or from the
-top hits, plus cosine similarity if `embed_model` is set (e.g. `nomic-embed-text` in Ollama). Notes with
-`pinned: true` are always included. When a note is too big for the remaining budget, its `summary` is injected instead.
+Retrieval: SQLite FTS5 (BM25, stemmed) over title, tags, summary and body, plus cosine similarity if
+`embed_model` is set (e.g. `nomic-embed-text` in Ollama). Then NetworkX spreads each top hit's score to notes
+within 2 hops in the graph, weighted by edge weight and distance, so related notes come along even when they
+share no words with the question. Notes with `pinned: true` are always included. When a note is too big for the
+remaining budget, its `summary` is injected instead.
+
+## Storage: SQLite + NetworkX
+
+The markdown files are the source of truth for note text; `vault/.index/vault.db` holds everything else:
+
+| Table | What |
+|---|---|
+| `notes` | name, path, title, summary, tags, pinned, mtime |
+| `notes_fts` | FTS5 full-text index |
+| `edges` | the graph: `src, dst, kind, relation, weight` |
+| `embeddings` | cached vectors per note |
+
+Edges come in two kinds. `link` edges are parsed from `[[wikilinks]]` in the markdown, so the vault still
+works in Obsidian. `relation` edges are typed (`part_of`, `decided_by`, `contradicts`, ...) and live only in
+SQL; Qwen adds them with the `link_notes` tool, and they survive edits to the notes. On load, the edges table
+becomes a NetworkX `DiGraph` used for retrieval, `related_notes`, and `python -m qwen_vault graph`.
+
+Indexing is incremental: only files whose modified time changed are re-parsed. Delete `.index/` any time to
+rebuild from the markdown (you'd lose `relation` edges, so back up `vault.db` if you rely on them).
 
 ## Subagents
 
@@ -59,7 +83,7 @@ Note: parallel subagents only run in parallel if your server does (Ollama: `OLLA
 
 ## Tools the model gets
 
-`search_memory`, `read_note`, `write_note`, `load_skill`, `spawn_agent`. If your server returns Qwen's raw
+`search_memory`, `read_note`, `write_note`, `related_notes`, `link_notes`, `load_skill`, `spawn_agent`. If your server returns Qwen's raw
 `<tool_call>{...}</tool_call>` text instead of parsed tool calls, the harness parses it itself. `<think>` blocks are
 stripped before they go into history, so reasoning doesn't eat the context window.
 
@@ -71,7 +95,7 @@ vault/
   memory/*.md             facts, preferences, findings (frontmatter: title, tags, summary, pinned)
   sessions/*.md           auto summaries of compacted conversation
   skills/<name>/SKILL.md  frontmatter name + description; body loaded on demand
-  .index/                 embedding cache
+  .index/vault.db         SQLite: notes, full-text index, graph edges, embeddings
 ```
 
 ## Benchmark: with vs without the vault
@@ -83,7 +107,7 @@ python -m qwen_vault bench
 Runs the same scripted conversation twice against your model: once as a plain chat that resends the full
 history every turn, once through qwen-vault. The script plants a few facts, pads the chat with long answers,
 then asks recall questions. In the vault run, recall happens in a **new conversation**, so the only way to
-answer is from memory the model saved. It prints prompt tokens per turn, totals, the largest single prompt,
+answer is from memory the model saved. It prints the memory graph's size (notes, link and relation edges), prompt tokens per turn, totals, the largest single prompt,
 time, and recall score, and writes everything to `bench-results.json`. The vault run uses a temporary copy of
 your vault. Options: `--mode plain|vault`, `--filler N` (more padding = bigger difference), `--script file.json`.
 

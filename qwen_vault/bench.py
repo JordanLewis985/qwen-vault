@@ -8,7 +8,7 @@ A script is JSON: {"turns": ["...", ...], "recall": [{"q": "...", "expect": ["wo
 `turns` plant facts and pad the conversation; `recall` questions come at the end and are scored by
 whether the answer contains every expected word (case-insensitive).
 
-The vault run uses a throwaway copy of your vault, so it never touches your real notes.
+The vault run uses a throwaway copy of your vault (and its own fresh SQLite index), so it never touches your real notes.
 Measured per request: prompt tokens (from the server's usage field; estimated if missing),
 completion tokens and wall time. Totals include subagent and compaction requests.
 """
@@ -100,7 +100,7 @@ def run_vault(cfg, turns, recall, log):
         log(f"  vault  recall (new conversation): {r['q']}")
         answers.append(say(r["q"]))
     notes = sorted(p.name for p in (tmp / "vault" / "memory").glob("*.md"))
-    return agent.llm, rows, answers, tmp, notes
+    return agent.llm, rows, answers, tmp, notes, agent.vault.stats()
 
 
 def score(answers, recall):
@@ -144,9 +144,9 @@ def main(argv=None):
         results.append(summarise("plain", *run_plain(cfg, turns, recall, log), recall))
     if a.mode in ("both", "vault"):
         print("\nqwen-vault (retrieved memory, compaction, tools):")
-        llm, rows, answers, tmp, notes = run_vault(cfg, turns, recall, log)
+        llm, rows, answers, tmp, notes, gstats = run_vault(cfg, turns, recall, log)
         r = summarise("vault", llm, rows, answers, recall)
-        r["notes_written"], r["vault_copy"] = notes, str(tmp)
+        r["notes_written"], r["vault_copy"], r["graph"] = notes, str(tmp), gstats
         results.append(r)
 
     print("\n" + "=" * 72)
@@ -162,6 +162,9 @@ def main(argv=None):
             print(f"  [{'ok' if x['ok'] else 'MISS'}] {x['q']} -> {x['answer'][:90]!r}")
         if r.get("notes_written") is not None:
             print(f"  notes the model saved: {r['notes_written']}")
+            g = r["graph"]
+            print(f"  memory graph (SQLite + NetworkX): {g['notes']} notes, edges {g['edges']}, "
+                  f"{g['components']} connected groups, orphans {len(g['orphans'])}")
     if any(r["estimated_tokens"] for r in results):
         print("\n(note: server sent no usage numbers, token counts are estimates)")
     Path(a.out).write_text(json.dumps(results, indent=2))
