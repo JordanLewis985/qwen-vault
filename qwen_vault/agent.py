@@ -30,20 +30,14 @@ from .llm import LLM, approx_tokens
 from .vault import Vault, load_skills
 
 BASE_RULES = """You are a local assistant with a long-term memory vault of markdown notes.
-- Relevant notes are shown under "Memory". Use search_memory / read_note to find more; do not guess.
-- When you learn something durable (user preferences, decisions, facts about projects), save it with write_note.
-  Keep notes small and focused, give each a one-line summary, and link related notes with [[Note name]].
-- Skills are instruction files. When a task matches a skill's description, call load_skill first and follow it.
-- For a big or separable subtask (research, reading many notes, drafting a section), call spawn_agent.
-  A subagent starts with a fresh context, does the work, and returns only a short report, which keeps your
-  own context small. Give it everything it needs in `task` and `context`; it cannot see this conversation.
-  Several spawn_agent calls in one turn run in parallel.
-- Notes form a graph. Use related_notes to explore around a note, and link_notes to record how two notes
-  relate (e.g. "decided_by", "part_of", "contradicts") without editing either note.
-- Keep memory clean. When a note is wrong, superseded by a newer note, or only mattered for a task that is now
-  finished (e.g. an old session log you have already distilled into proper notes), call forget_note with a reason.
-  Forgotten notes are archived, not destroyed, so the user can restore them. Never forget something just to save
-  space if it may matter again; update it with write_note instead."""
+- Notes relevant to the message are under "Memory". Use search_memory / read_note for more; don't guess.
+- Save durable facts (preferences, decisions, project facts) with write_note: small notes, a one-line summary,
+  [[Note name]] links. Use link_notes to record how two notes relate, related_notes to explore around one.
+- If a task matches a skill, call load_skill first and follow it.
+- For big separable subtasks, call spawn_agent: it runs in a fresh context (it can't see this chat, so pass what
+  it needs) and returns a short report. Several in one turn run in parallel.
+- forget_note archives notes that are wrong, superseded, or only mattered for a finished task. Update a note
+  with write_note instead if it may matter again."""
 
 SUBAGENT_RULES = """You are a subagent. You were given one task by a parent agent and cannot talk to the user.
 Do the task using your tools, then reply with a concise final report (under ~300 words) containing only
@@ -99,13 +93,35 @@ class Agent:
 
     # ---------- token budgets (all derived from the real context window) ----------
     @property
+    def window(self) -> int:
+        """The real context window: config.toml's context_tokens, capped by what the server reports."""
+        return self.llm.context_window
+
+    @property
     def usable_tokens(self) -> int:
-        """Prompt tokens we allow ourselves: the window minus room for the reply."""
-        c = self.cfg.context_tokens
-        return max(c // 2, c - self.cfg.reply_reserve_tokens)
+        """Prompt tokens we allow ourselves: the window minus room for the reply (at most a quarter of it)."""
+        c = self.window
+        return c - min(self.cfg.reply_reserve_tokens, c // 4)
 
     def _budget(self, configured: int, share: float) -> int:
         return max(256, min(configured, int(self.usable_tokens * share)))
+
+    def context_report(self, query: str = "hello") -> dict:
+        """Where the prompt's tokens go before any chat history (estimates, calibrated after the first request)."""
+        r = self.llm.token_ratio
+        t = lambda s: int(approx_tokens(s) * r)
+        qmd = self.vault.root / "QWEN.md"
+        skills = "\n".join(f"- {s.name}: {s.description}" for s in self.skills.values())
+        mem = self.vault.context_for(query, self._budget(self.cfg.memory_budget_tokens, 0.25))
+        parts = {"rules": t(SUBAGENT_RULES if self.depth else BASE_RULES),
+                 "QWEN.md": t(qmd.read_text(encoding="utf-8")) if qmd.exists() else 0,
+                 "skill list": t(skills), "tool definitions": t(json.dumps(self.tools())),
+                 f"memory for {query!r}": t(mem)}
+        return {"configured_window": self.cfg.context_tokens, "server_window": self.llm.server_context(),
+                "window_used": self.window, "reply_reserve": self.window - self.usable_tokens,
+                "prompt_budget": self.usable_tokens, "baseline": parts, "baseline_total": sum(parts.values()),
+                "history_budget": self._budget(self.cfg.history_budget_tokens, 0.4),
+                "memory_budget": self._budget(self.cfg.memory_budget_tokens, 0.25)}
 
     def _est(self, messages: list[dict], tools: list[dict] | None = None) -> int:
         """Estimated real prompt tokens, corrected by what the server has reported so far."""
@@ -309,7 +325,7 @@ class Agent:
             content = THINK.sub("", msg.get("content") or "")
             calls = msg.get("tool_calls") or []
             if msg.get("_finish") == "length" and not calls:
-                content = self._continue(user_msg, content)
+                content = self._continue(user_msg, content, msg.get("_reasoning", 0))
             if not calls:  # fallback when the server doesn't parse Qwen's <tool_call> tags
                 for i, m in enumerate(TEXT_TOOL_CALL.findall(content)):
                     try:
@@ -340,7 +356,7 @@ class Agent:
                                      "name": c["function"]["name"], "content": self._clip(r, 0.25)})
         return "(stopped: too many tool steps)"
 
-    def _continue(self, user_msg: str, partial: str) -> str:
+    def _continue(self, user_msg: str, partial: str, thought: int = 0) -> str:
         """The reply hit the token limit: ask for the rest and stitch the pieces together."""
         text = partial
         for i in range(self.cfg.max_continuations):
@@ -358,7 +374,16 @@ class Agent:
             if len(self.history) >= 2 and self.history[-1] is ask_more:
                 del self.history[-2:]
             more = THINK.sub("", msg.get("content") or "")
+            thought += msg.get("_reasoning", 0)
             text = text + more
             if msg.get("_finish") != "length":
                 break
+            if not more.strip():  # no progress: continuing again would only repeat this
+                self.log(f"[{self.name}] continuation produced nothing; stopping")
+                break
+        if not text.strip():
+            why = ("it spent its whole output budget thinking" if thought else "it hit the token limit before writing anything")
+            text = (f"(No answer: {why}. The model's context window is {self.window} tokens and this prompt used about "
+                    f"{self._est(self._fit(user_msg), self.tools())} of them. Raise the window on the server "
+                    "(Ollama: OLLAMA_CONTEXT_LENGTH) or ask for a shorter answer.)")
         return text

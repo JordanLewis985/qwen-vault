@@ -38,6 +38,7 @@ python -m qwen_vault web             # the same chat in your browser: http://127
 python -m qwen_vault run "task"      # one-shot
 python -m qwen_vault search "query"  # check what memory would be retrieved
 python -m qwen_vault index           # stats; builds embeddings if embed_model is set
+python -m qwen_vault context         # context window (config vs Ollama) and where prompt tokens go
 python -m qwen_vault graph --export vault.graphml   # graph stats, export for Gephi/yEd/NetworkX
 python -m qwen_vault prune --dry-run # which unused notes would be archived
 python -m qwen_vault forget "Note"   # archive a note now; `restore "Note"` brings it back
@@ -137,6 +138,8 @@ whatever the model supports, and silently drops the start of longer prompts. Eit
 window (Windows: `setx OLLAMA_CONTEXT_LENGTH 32768`, then restart Ollama; or the context slider in the Ollama
 app) or set `context_tokens = 4096` in `config.toml`. If the server reports far fewer prompt tokens than were
 sent, qwen-vault prints a warning telling you so.
+qwen-vault also asks Ollama what window the model is really running with and budgets for the smaller of that and
+`context_tokens`, so a mismatch can't overfill the prompt.
 
 ## Forgetting
 

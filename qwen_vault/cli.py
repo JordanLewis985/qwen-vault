@@ -9,6 +9,7 @@
   python -m qwen_vault prune [--days N] [--dry-run]   archive notes unused for N days (default: forget_after_days)
   python -m qwen_vault forget "note" [--reason r]     archive one note now
   python -m qwen_vault restore "note"                 bring an archived note back
+  python -m qwen_vault context ["query"]   context window (configured vs server) and where prompt tokens go
   python -m qwen_vault bench                compare plain chat vs vault on the same conversation
 """
 from __future__ import annotations
@@ -32,6 +33,7 @@ def main() -> None:
     r = sp.add_parser("run"); r.add_argument("task", help="task text, or - for stdin"); r.add_argument("--depth", type=int, default=0)
     s = sp.add_parser("search"); s.add_argument("query")
     sp.add_parser("index")
+    cx = sp.add_parser("context"); cx.add_argument("query", nargs="?", default="hello")
     g = sp.add_parser("graph"); g.add_argument("--export", help="write the graph to .graphml, .gexf or .json")
     p = sp.add_parser("prune"); p.add_argument("--days", type=float); p.add_argument("--dry-run", action="store_true")
     p.add_argument("--all-folders", action="store_true", help="ignore forget_folders; any unpinned note is eligible")
@@ -61,6 +63,17 @@ def main() -> None:
         print(Agent(cfg).vault.forget(a.name, a.reason))
     elif a.cmd == "restore":
         print(Agent(cfg).vault.restore(a.name))
+    elif a.cmd == "context":
+        rep = Agent(cfg).context_report(a.query)
+        sw = rep["server_window"]
+        print(f"context window: {rep['window_used']} tokens  (config.toml: {rep['configured_window']}, "
+              f"server: {sw if sw else 'unknown; Ollama reports it once the model is loaded'})")
+        print(f"  kept free for the reply: {rep['reply_reserve']}   prompt budget: {rep['prompt_budget']}")
+        print(f"  baseline sent with every message: ~{rep['baseline_total']} tokens")
+        for k, v in rep["baseline"].items():
+            print(f"    {k:<28}{v:>6}")
+        print(f"  caps: retrieved memory {rep['memory_budget']}, recent history {rep['history_budget']} "
+              "(older turns are summarised past this)")
     elif a.cmd == "search":
         agent = Agent(cfg)
         for n, s_ in agent.vault.search(a.query):
