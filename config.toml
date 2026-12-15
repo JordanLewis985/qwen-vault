@@ -17,3 +17,10 @@ max_agent_depth = 2           # main -> sub -> sub-sub
 max_tool_steps = 12
 subagent_mode = "inprocess"   # or "subprocess": each subagent is a separate `python -m qwen_vault run` process
 temperature = 0.6
+
+# Forgetting: notes unused (not read, searched or injected) for this many days are moved to vault/archive/
+# when a chat starts. 0 = never. Only folders listed in forget_folders; pinned notes are always kept.
+# `python -m qwen_vault prune --dry-run` shows what would go. Qwen can also archive notes itself with forget_note.
+forget_after_days = 30
+forget_folders = ["sessions"]
+allow_model_forget = true

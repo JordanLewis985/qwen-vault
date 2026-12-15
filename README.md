@@ -26,6 +26,8 @@ python -m qwen_vault run "task"      # one-shot
 python -m qwen_vault search "query"  # check what memory would be retrieved
 python -m qwen_vault index           # stats; builds embeddings if embed_model is set
 python -m qwen_vault graph --export vault.graphml   # graph stats, export for Gephi/yEd/NetworkX
+python -m qwen_vault prune --dry-run # which unused notes would be archived
+python -m qwen_vault forget "Note"   # archive a note now; `restore "Note"` brings it back
 ```
 
 Open `vault/` in Obsidian too if you like: it's just markdown, so graph view, backlinks and editing all work.
@@ -59,6 +61,7 @@ The markdown files are the source of truth for note text; `vault/.index/vault.db
 | `notes_fts` | FTS5 full-text index |
 | `edges` | the graph: `src, dst, kind, relation, weight` |
 | `embeddings` | cached vectors per note |
+| `access` | created, last used, use count per note (drives forgetting) |
 
 Edges come in two kinds. `link` edges are parsed from `[[wikilinks]]` in the markdown, so the vault still
 works in Obsidian. `relation` edges are typed (`part_of`, `decided_by`, `contradicts`, ...) and live only in
@@ -67,6 +70,28 @@ becomes a NetworkX `DiGraph` used for retrieval, `related_notes`, and `python -m
 
 Indexing is incremental: only files whose modified time changed are re-parsed. Delete `.index/` any time to
 rebuild from the markdown (you'd lose `relation` edges, so back up `vault.db` if you rely on them).
+
+## Forgetting
+
+Memory only grows unless something removes it, so there are two ways notes leave it. Neither deletes anything:
+the note moves to `vault/archive/` (same sub-folder, with `archived` and `archived_reason` added to its
+frontmatter) and drops out of the index, search and graph. `python -m qwen_vault restore "Note"` puts it back.
+
+- **Qwen decides.** The main agent has a `forget_note(name, reason)` tool and is told to use it for notes that
+  are wrong, superseded, or only mattered for a task that is finished, such as a session log it has already
+  turned into proper notes. Subagents don't get it, since they can't see the conversation. Set
+  `allow_model_forget = false` to turn it off.
+- **Time decides.** Every time a note is read, searched for, written, or injected into context, its
+  `last_accessed` time is updated. When a chat starts, notes in `forget_folders` that haven't been used for
+  `forget_after_days` are archived. The default is 30 days and only `sessions/`, because session logs pile up
+  as old turns are compacted. Add `"memory"` to the list to let unused facts age out too, or set
+  `forget_after_days = 0` to turn it off. `python -m qwen_vault prune --dry-run` shows what would go;
+  `--days N` and `--all-folders` override the config for one run.
+
+Pinned notes, `QWEN.md` and skills are never forgotten. Editing a note by hand counts as using it.
+
+There is no automatic "new chat" when one fills up: older turns are summarised into a rolling summary and
+appended to `vault/sessions/`, so the same chat keeps going. `/new` in `chat` starts a fresh one on purpose.
 
 ## Subagents
 
@@ -83,7 +108,7 @@ Note: parallel subagents only run in parallel if your server does (Ollama: `OLLA
 
 ## Tools the model gets
 
-`search_memory`, `read_note`, `write_note`, `related_notes`, `link_notes`, `load_skill`, `spawn_agent`. If your server returns Qwen's raw
+`search_memory`, `read_note`, `write_note`, `related_notes`, `link_notes`, `forget_note`, `load_skill`, `spawn_agent`. If your server returns Qwen's raw
 `<tool_call>{...}</tool_call>` text instead of parsed tool calls, the harness parses it itself. `<think>` blocks are
 stripped before they go into history, so reasoning doesn't eat the context window.
 
@@ -95,6 +120,7 @@ vault/
   memory/*.md             facts, preferences, findings (frontmatter: title, tags, summary, pinned)
   sessions/*.md           auto summaries of compacted conversation
   skills/<name>/SKILL.md  frontmatter name + description; body loaded on demand
+  archive/                forgotten notes (not indexed; `restore` moves them back)
   .index/vault.db         SQLite: notes, full-text index, graph edges, embeddings
 ```
 

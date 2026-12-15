@@ -26,6 +26,12 @@ class Config:
     max_tool_steps: int = 12       # tool calls per turn before the agent must answer
     subagent_mode: str = "inprocess"   # "inprocess" or "subprocess"
     temperature: float = 0.6
+    # Forgetting. Notes nobody has read, searched for or had injected into context for this many days are
+    # moved to vault/archive/ when a chat starts (0 = never). Only notes in forget_folders are eligible;
+    # pinned notes never are. allow_model_forget gives the main agent a forget_note tool.
+    forget_after_days: float = 0
+    forget_folders: list = field(default_factory=lambda: ["sessions"])
+    allow_model_forget: bool = True
     extra: dict = field(default_factory=dict)
 
 
@@ -44,5 +50,10 @@ def load_config(path: str | None = None) -> Config:
         env = os.environ.get("QV_" + k.upper())
         if env is not None:
             cur = getattr(cfg, k)
-            setattr(cfg, k, type(cur)(env) if not isinstance(cur, dict) else cur)
+            if isinstance(cur, list):
+                setattr(cfg, k, [x.strip() for x in env.split(",") if x.strip()])
+            elif isinstance(cur, bool):
+                setattr(cfg, k, env.lower() in ("1", "true", "yes"))
+            elif not isinstance(cur, dict):
+                setattr(cfg, k, type(cur)(env))
     return cfg

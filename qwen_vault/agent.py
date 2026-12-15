@@ -32,7 +32,11 @@ BASE_RULES = """You are a local assistant with a long-term memory vault of markd
   own context small. Give it everything it needs in `task` and `context`; it cannot see this conversation.
   Several spawn_agent calls in one turn run in parallel.
 - Notes form a graph. Use related_notes to explore around a note, and link_notes to record how two notes
-  relate (e.g. "decided_by", "part_of", "contradicts") without editing either note."""
+  relate (e.g. "decided_by", "part_of", "contradicts") without editing either note.
+- Keep memory clean. When a note is wrong, superseded by a newer note, or only mattered for a task that is now
+  finished (e.g. an old session log you have already distilled into proper notes), call forget_note with a reason.
+  Forgotten notes are archived, not destroyed, so the user can restore them. Never forget something just to save
+  space if it may matter again; update it with write_note instead."""
 
 SUBAGENT_RULES = """You are a subagent. You were given one task by a parent agent and cannot talk to the user.
 Do the task using your tools, then reply with a concise final report (under ~300 words) containing only
@@ -58,6 +62,9 @@ TOOLS = {
     "link_notes": tool("link_notes", "Record a typed relationship between two existing notes in the memory graph.",
                        {"src": S, "dst": S, "relation": {"type": "string", "description": "e.g. related, part_of, decided_by, contradicts"}},
                        ["src", "dst"]),
+    "forget_note": tool("forget_note", "Forget an obsolete note: archive it out of memory (the user can restore it).",
+                        {"name": S, "reason": {"type": "string", "description": "Why it is no longer needed"}},
+                        ["name", "reason"]),
     "load_skill": tool("load_skill", "Load the full instructions of a skill by name.", {"name": S}, ["name"]),
     "spawn_agent": tool("spawn_agent", "Run a subtask in a separate Qwen chat with a fresh context; returns its final report.",
                         {"task": {"type": "string", "description": "What to do and what to report back"},
@@ -82,9 +89,20 @@ class Agent:
         self.session_id = datetime.now().strftime("%Y-%m-%d %H%M") + "-" + uuid.uuid4().hex[:4]
         self.log = log or (lambda msg: print(msg, file=sys.stderr))
 
+    def auto_prune(self) -> list[str]:
+        """Archive notes unused for forget_after_days (called when a chat or top-level run starts)."""
+        if self.depth or not self.cfg.forget_after_days:
+            return []
+        lines = self.vault.prune(self.cfg.forget_after_days, self.cfg.forget_folders or None)
+        for line in lines:
+            self.log(f"[{self.name}] {line}")
+        return lines
+
     # ---------- prompt assembly ----------
     def tools(self) -> list[dict]:
         names = ["search_memory", "read_note", "write_note", "related_notes", "link_notes", "load_skill"]
+        if self.depth == 0 and self.cfg.allow_model_forget:
+            names.append("forget_note")  # only the main agent, which can see the whole conversation
         if self.depth < self.cfg.max_agent_depth:
             names.append("spawn_agent")
         return [TOOLS[n] for n in names]
@@ -129,11 +147,13 @@ class Agent:
         try:
             if name == "search_memory":
                 hits = self.vault.search(args["query"], k=8, tags=args.get("tags"))
+                self.vault.touch(n.name for n, _ in hits)
                 return "\n".join(f"- [[{n.name}]] ({', '.join(sorted(n.tags))}): {n.summary[:200]}" for n, _ in hits) or "No matches."
             if name == "read_note":
                 n = self.vault.get(args["name"])
                 if not n:
                     return f"No note named {args['name']!r}."
+                self.vault.touch([n.name])
                 rel = self.vault.related(n.name, depth=1)
                 return n.render() + (f"\nConnected: {', '.join(f'[[{o}]] ({how})' for o, _, how in rel)}" if rel else "")
             if name == "related_notes":
@@ -145,6 +165,10 @@ class Agent:
                 n = self.vault.write(args["title"], args["body"], args.get("tags"), args.get("summary", ""),
                                      append=bool(args.get("append")))
                 return f"Saved [[{n.name}]] at {n.path.relative_to(self.vault.root)}"
+            if name == "forget_note":
+                if self.depth or not self.cfg.allow_model_forget:
+                    return "forget_note is not available here."
+                return self.vault.forget(args["name"], args.get("reason", ""))
             if name == "load_skill":
                 s = self.skills.get(args["name"])
                 return s.load() if s else f"No skill {args['name']!r}. Available: {', '.join(self.skills)}"

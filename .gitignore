@@ -10,10 +10,13 @@ vault/.obsidian/workspace*.json
 vault/memory/*
 !vault/memory/About the user.md
 !vault/memory/Vault conventions.md
+vault/archive/
 
 # Bench output and local overrides
 bench-results*.json
 qv-bench-*/
+*.graphml
+*.gexf
 *.local.toml
 .env
 .env.*

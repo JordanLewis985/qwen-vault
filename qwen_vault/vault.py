@@ -17,6 +17,10 @@ Storage (vault/.index/vault.db, rebuilt from the .md files at any time, so it is
                 kind "link"     parsed from [[wikilinks]] in the markdown (kept so Obsidian still works)
                 kind "relation" typed edges added with link_notes(); these live only in SQL
   embeddings  cached vectors per note (only if embed_model is set)
+  access      per note: created, last_accessed, access_count (drives forgetting)
+
+Forgetting: forget() moves a note to vault/archive/ (never a hard delete) and drops it from the
+index; prune() does that for notes nobody has used in N days. Pinned notes are never forgotten.
 
 The edges table is loaded into a NetworkX graph. Retrieval = FTS5 BM25 score
 (+ cosine similarity if embeddings are on), then spreading activation over the
@@ -34,6 +38,7 @@ import math
 import re
 import sqlite3
 import threading
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -113,6 +118,8 @@ CREATE TABLE IF NOT EXISTS edges(
   weight REAL DEFAULT 1.0, created TEXT, PRIMARY KEY(src, dst, kind, relation));
 CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst);
 CREATE TABLE IF NOT EXISTS embeddings(name TEXT PRIMARY KEY, hash TEXT, vec TEXT);
+CREATE TABLE IF NOT EXISTS access(
+  name TEXT PRIMARY KEY, created REAL, last_accessed REAL, access_count INTEGER DEFAULT 0);
 """
 
 
@@ -151,7 +158,7 @@ def read_note_file(p: Path) -> Note:
 
 
 class Vault:
-    SKIP_DIRS = {".obsidian", ".index", ".trash", "skills"}
+    SKIP_DIRS = {".obsidian", ".index", ".trash", "skills", "archive"}
 
     def __init__(self, root: str | Path, llm=None):
         self.root = Path(root)
@@ -192,8 +199,11 @@ class Vault:
                 mt = p.stat().st_mtime
                 if known.get(name) != mt:
                     self._index(read_note_file(p), mt); changed = True
+            # notes indexed before access tracking existed start their clock at their mtime
+            self._x("INSERT OR IGNORE INTO access(name, created, last_accessed, access_count) "
+                    "SELECT name, mtime, mtime, 0 FROM notes")
+            self.db.commit()
             if changed:
-                self.db.commit()
                 self._graph = None
             self._load_embeddings()
 
@@ -202,6 +212,7 @@ class Vault:
         self._x("DELETE FROM notes_fts WHERE name=?", (name,))
         self._x("DELETE FROM edges WHERE src=? OR (dst=? AND kind='relation')", (name, name))
         self._x("DELETE FROM embeddings WHERE name=?", (name,))
+        self._x("DELETE FROM access WHERE name=?", (name,))
         self._cache.pop(name, None)
 
     def _index(self, n: Note, mtime: float) -> None:
@@ -211,6 +222,9 @@ class Vault:
                          int(bool(n.meta.get("pinned"))), mtime))
         self._x("INSERT INTO notes_fts VALUES(?,?,?,?,?)",
                         (n.name, n.title, " ".join(n.tags), n.summary, n.body))
+        # new notes start their "last used" clock at the file's mtime; existing rows are kept
+        self._x("INSERT OR IGNORE INTO access(name, created, last_accessed, access_count) VALUES(?,?,?,0)",
+                (n.name, mtime, mtime))
         # link edges are owned by the file: replace them; relation edges are left alone
         self._x("DELETE FROM edges WHERE src=? AND kind='link'", (n.name,))
         for dst in {m.strip() for m in WIKILINK.findall(n.body)}:
@@ -360,14 +374,105 @@ class Vault:
 
     def context_for(self, query: str, budget_tokens: int) -> str:
         """Relevant notes packed into a token budget (full body if it fits, else summary)."""
-        parts, used = [], 0
+        parts, used, injected = [], 0, []
         for note, _ in self.search(query, k=12, pinned=True):
             full = note.render(full=True)
             text = full if used + approx_tokens(full) <= budget_tokens else note.render(full=False)
             if used + approx_tokens(text) > budget_tokens:
                 continue
             parts.append(text); used += approx_tokens(text)
+            injected.append(note.name)
+        self.touch(injected)
         return "\n".join(parts)
+
+    # ---------- access tracking + forgetting ----------
+    def touch(self, names) -> None:
+        """Record that notes were used (read, searched for, or injected into context)."""
+        now = time.time()
+        with self.lock:
+            self.db.executemany("UPDATE access SET last_accessed=?, access_count=access_count+1 WHERE name=?",
+                                [(now, n) for n in set(names)])
+            self.db.commit()
+
+    def access_info(self, name: str) -> tuple[float, float, int] | None:
+        row = next(iter(self._x("SELECT created, last_accessed, access_count FROM access WHERE name=?", (name,))), None)
+        return tuple(row) if row else None
+
+    def forget(self, name: str, reason: str = "") -> str:
+        """Move a note to vault/archive/ (same sub-folder) and drop it from the index and graph."""
+        with self.lock:
+            n = self.get(name)
+            if not n:
+                return f"No note named {name!r}."
+            if n.meta.get("pinned"):
+                return f"[[{n.name}]] is pinned; unpin it (pinned: false) before forgetting it."
+            rel = n.path.relative_to(self.root)
+            dest = self.root / "archive" / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists():
+                dest = dest.with_name(f"{dest.stem} ({datetime.now():%Y-%m-%d %H%M%S}){dest.suffix}")
+            meta, body = parse_frontmatter(n.path.read_text(encoding="utf-8"))
+            meta["archived"] = datetime.now().isoformat(timespec="seconds")
+            if reason:
+                meta["archived_reason"] = reason.replace("\n", " ")[:200]
+            dest.write_text(dump_frontmatter(meta) + body, encoding="utf-8")
+            n.path.unlink()
+            self._drop(n.name)
+            # relation edges pointing at it die with it; [[links]] in other notes stay (Obsidian shows them unresolved)
+            self.db.commit()
+            self._graph = None
+            self._emb.pop(n.name, None)
+            return f"Forgot [[{n.name}]] (archived to {dest.relative_to(self.root).as_posix()})"
+
+    def restore(self, name: str) -> str:
+        """Move an archived note back to where it was."""
+        with self.lock:
+            arch = self.root / "archive"
+            hits = [p for p in arch.rglob("*.md") if p.stem.lower() == name.strip().lower()] if arch.exists() else []
+            if not hits:
+                return f"No archived note named {name!r}."
+            src = max(hits, key=lambda p: p.stat().st_mtime)
+            dest = self.root / src.relative_to(arch)
+            if dest.exists():
+                return f"{dest.relative_to(self.root).as_posix()} already exists; not overwriting."
+            meta, body = parse_frontmatter(src.read_text(encoding="utf-8"))
+            meta.pop("archived", None); meta.pop("archived_reason", None)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text((dump_frontmatter(meta) if meta else "") + body, encoding="utf-8")
+            src.unlink()
+            self.reload()
+            self.touch([dest.stem])
+            return f"Restored [[{dest.stem}]] to {dest.relative_to(self.root).as_posix()}"
+
+    def stale(self, days: float, folders: list[str] | None = None) -> list[tuple[str, float]]:
+        """Unpinned notes not used for `days` days (optionally only in some top-level folders),
+        oldest first, with their idle time in days."""
+        cutoff = time.time() - days * 86400
+        out = []
+        for name, path, last in self._x(
+                "SELECT n.name, n.path, COALESCE(a.last_accessed, n.mtime) FROM notes n "
+                "LEFT JOIN access a ON a.name = n.name WHERE n.pinned = 0"):
+            p = Path(path)
+            # a hand-edited file counts as used
+            last = max(last or 0, p.stat().st_mtime if p.exists() else 0)
+            if last >= cutoff:
+                continue
+            if folders:
+                top = p.relative_to(self.root).parts[0] if len(p.relative_to(self.root).parts) > 1 else ""
+                if top not in folders:
+                    continue
+            out.append((name, (time.time() - last) / 86400))
+        return sorted(out, key=lambda x: -x[1])
+
+    def prune(self, days: float, folders: list[str] | None = None, dry_run: bool = False) -> list[str]:
+        """Archive every stale note. Returns one line per note."""
+        lines = []
+        for name, idle in self.stale(days, folders):
+            if dry_run:
+                lines.append(f"would forget [[{name}]] (unused {idle:.0f} days)")
+            else:
+                lines.append(self.forget(name, f"unused for {idle:.0f} days"))
+        return lines
 
     # ---------- writing ----------
     def write(self, title: str, body: str, tags: list[str] | None = None, summary: str = "",
@@ -391,6 +496,7 @@ class Vault:
                     meta["summary"] = summary.replace("\n", " ")
                 path.write_text(dump_frontmatter(meta) + body.strip() + "\n", encoding="utf-8")
             self.reload()
+            self.touch([path.stem])
             return self.note(path.stem)
 
     def stats(self) -> dict:

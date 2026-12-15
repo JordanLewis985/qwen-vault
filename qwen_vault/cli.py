@@ -5,6 +5,9 @@
   python -m qwen_vault search "query"       test retrieval
   python -m qwen_vault index                rebuild index / embeddings, print stats
   python -m qwen_vault graph [--export f]   graph stats; export to .graphml/.gexf/.json for other tools
+  python -m qwen_vault prune [--days N] [--dry-run]   archive notes unused for N days (default: forget_after_days)
+  python -m qwen_vault forget "note" [--reason r]     archive one note now
+  python -m qwen_vault restore "note"                 bring an archived note back
   python -m qwen_vault bench                compare plain chat vs vault on the same conversation
 """
 from __future__ import annotations
@@ -28,12 +31,31 @@ def main() -> None:
     s = sp.add_parser("search"); s.add_argument("query")
     sp.add_parser("index")
     g = sp.add_parser("graph"); g.add_argument("--export", help="write the graph to .graphml, .gexf or .json")
+    p = sp.add_parser("prune"); p.add_argument("--days", type=float); p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--all-folders", action="store_true", help="ignore forget_folders; any unpinned note is eligible")
+    f = sp.add_parser("forget"); f.add_argument("name"); f.add_argument("--reason", default="forgotten by user")
+    rs = sp.add_parser("restore"); rs.add_argument("name")
     a = ap.parse_args()
     cfg = load_config(a.config)
 
     if a.cmd == "run":
         task = sys.stdin.read() if a.task == "-" else a.task
-        print(Agent(cfg, depth=a.depth, name="sub" if a.depth else "main").ask(task))
+        agent = Agent(cfg, depth=a.depth, name="sub" if a.depth else "main")
+        agent.auto_prune()
+        print(agent.ask(task))
+    elif a.cmd == "prune":
+        days = a.days if a.days is not None else cfg.forget_after_days
+        if not days:
+            sys.exit("Give --days N, or set forget_after_days in config.toml.")
+        v = Agent(cfg).vault
+        folders = None if a.all_folders else (cfg.forget_folders or None)
+        lines = v.prune(days, folders, dry_run=a.dry_run)
+        print("\n".join(lines) or f"Nothing unused for {days:g} days"
+              + (f" in {', '.join(folders)}/" if folders else "") + ".")
+    elif a.cmd == "forget":
+        print(Agent(cfg).vault.forget(a.name, a.reason))
+    elif a.cmd == "restore":
+        print(Agent(cfg).vault.restore(a.name))
     elif a.cmd == "search":
         agent = Agent(cfg)
         for n, s_ in agent.vault.search(a.query):
@@ -59,6 +81,7 @@ def main() -> None:
             print(f"wrote {a.export}")
     else:
         agent = Agent(cfg)
+        agent.auto_prune()
         print(f"qwen-vault | model {cfg.model} @ {cfg.base_url} | {len(agent.vault.names())} notes | "
               "/remember <text>, /search <q>, /new, /quit")
         while True:
