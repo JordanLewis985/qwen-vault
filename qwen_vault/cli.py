@@ -1,6 +1,7 @@
 """CLI.
 
   python -m qwen_vault chat                 interactive chat with memory + subagents
+  python -m qwen_vault web [--port 8765]    the same chat in your browser at http://127.0.0.1:8765
   python -m qwen_vault run "task"           one-shot (also how subprocess subagents run)
   python -m qwen_vault search "query"       test retrieval
   python -m qwen_vault index                rebuild index / embeddings, print stats
@@ -27,6 +28,7 @@ def main() -> None:
     ap.add_argument("--config", default=None)
     sp = ap.add_subparsers(dest="cmd", required=True)
     sp.add_parser("chat")
+    w = sp.add_parser("web"); w.add_argument("--host", default="127.0.0.1"); w.add_argument("--port", type=int, default=8765)
     r = sp.add_parser("run"); r.add_argument("task", help="task text, or - for stdin"); r.add_argument("--depth", type=int, default=0)
     s = sp.add_parser("search"); s.add_argument("query")
     sp.add_parser("index")
@@ -38,7 +40,10 @@ def main() -> None:
     a = ap.parse_args()
     cfg = load_config(a.config)
 
-    if a.cmd == "run":
+    if a.cmd == "web":
+        from .web import serve
+        serve(cfg, a.host, a.port)
+    elif a.cmd == "run":
         task = sys.stdin.read() if a.task == "-" else a.task
         agent = Agent(cfg, depth=a.depth, name="sub" if a.depth else "main")
         agent.auto_prune()

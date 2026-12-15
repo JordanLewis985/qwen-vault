@@ -22,6 +22,7 @@ Then:
 
 ```
 python -m qwen_vault chat            # chat with memory + subagents
+python -m qwen_vault web             # the same chat in your browser: http://127.0.0.1:8765
 python -m qwen_vault run "task"      # one-shot
 python -m qwen_vault search "query"  # check what memory would be retrieved
 python -m qwen_vault index           # stats; builds embeddings if embed_model is set
@@ -70,6 +71,31 @@ becomes a NetworkX `DiGraph` used for retrieval, `related_notes`, and `python -m
 
 Indexing is incremental: only files whose modified time changed are re-parsed. Delete `.index/` any time to
 rebuild from the markdown (you'd lose `relation` edges, so back up `vault.db` if you rely on them).
+
+## Web UI
+
+```
+python -m qwen_vault web                 # then open http://127.0.0.1:8765
+python -m qwen_vault web --port 9000     # another port
+```
+
+A chat page served by a small local HTTP server (standard library only, no extra installs). It has:
+
+- a message list with markdown, code blocks (with a copy button) and clickable `[[note]]` links
+- live progress while Qwen works: tool calls, compaction, rollover and "continuing" notices appear above the
+  reply as they happen
+- **New chat**, which starts a fresh context; memory carries over as usual
+- a sidebar with past session notes and a memory search; click any note to read it
+
+Each browser tab has its own conversation. Several tabs can chat at once; they share one vault. The server
+only listens on `127.0.0.1`, so nothing outside your computer can reach it, and it ignores requests from
+other web sites open in your browser. Using `--host 0.0.0.0` exposes your model and vault to your network
+with no password, so only do that on a network you trust.
+
+The API is plain HTTP + JSON if you want to script it: `POST /api/chat` with
+`{"conversation": id-or-null, "message": "..."}` returns a `text/event-stream` of `conversation`, `log`,
+`reply` and `error` events; `POST /api/new`, `GET /api/sessions`, `GET /api/note?name=`,
+`GET /api/search?q=` and `GET /api/status` do what they say. See `qwen_vault/web.py`.
 
 ## Long chats: no manual restarts
 
