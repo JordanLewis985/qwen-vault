@@ -120,8 +120,10 @@ excerpts without sending tool definitions. Memory-related questions can request 
 Explicit requests to save memories, use notes or delegate work enable the vault tools for that message.
 Type `/vault <message>` in terminal or browser chat to enable them for any turn. `run` and subagents use
 the vault tools by default. Set `plain_chat_fast_path = false` for automatic vault tools on every turn.
-For durable memory across conversations, explicitly ask Qwen to remember a fact or use `/remember` in the
-terminal. Casual early turns may end before any chat passages move to storage.
+For durable memory across conversations, type `/remember <fact>` in terminal or browser chat to write the
+text as a Markdown note without a chat-model request. Asking in natural language with “Remember that…”
+lets Qwen interpret the request using the note tools. Casual early turns may end before any chat passages
+move to storage.
 
 You never need to start a new chat because the old one is full. Every request is checked against
 `context_tokens` (minus `reply_reserve_tokens` kept free for the answer) before it is sent:

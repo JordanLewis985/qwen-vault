@@ -117,8 +117,4 @@ def main() -> None:
                 for n, s_ in agent.vault.search(line[8:]):
                     print(f"  {s_:5.2f} [[{n.name}]] {n.summary[:90]}")
                 continue
-            if line.startswith("/remember "):
-                text = line[10:]
-                n = agent.vault.write(text[:60], text, tags=["remembered"], summary=text[:200], folder="memory")
-                print(f"  saved [[{n.name}]]"); continue
             print("\nqwen> " + agent.ask(line))

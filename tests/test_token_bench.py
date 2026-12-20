@@ -36,6 +36,39 @@ def scripted_response(client, path, body):
 
 
 class TokenBenchmarkTest(unittest.TestCase):
+    def test_literal_remember_writes_a_note_without_chat_requests(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(
+            LLM, "chat", side_effect=AssertionError("unexpected chat request")
+        ):
+            agent = Agent(Config(vault=root))
+            with closing(agent.vault.db):
+                self.assertTrue(agent.ask("/remember").startswith("Use /remember"))
+                text = "The greenhouse opens at noon."
+                self.assertTrue(agent.ask(f"/remember {text}").startswith("Saved [["))
+                fresh = Agent(agent.cfg, vault=agent.vault)
+                note = fresh.vault.get(text)
+                self.assertEqual(note.body.strip(), text)
+                self.assertIn("remembered", note.tags)
+                self.assertEqual(agent.history, [])
+
+    def test_scoped_save_sends_fewer_tokens_than_full_vault(self):
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(LLM, "_post", scripted_response),
+            patch.object(LLM, "server_context", return_value=None),
+        ):
+            totals = []
+            for force_vault in (False, True):
+                agent = Agent(Config(vault=str(Path(root) / str(force_vault))), log=lambda _: None)
+                with closing(agent.vault.db):
+                    result = agent.ask("Remember my weather station uses SQLite.", force_vault=force_vault)
+                    self.assertEqual(result, "Saved the project details.")
+                    self.assertIsNotNone(agent.vault.get("Weather station"))
+                    self.assertEqual(len(agent.llm.calls), 2)
+                    totals.append(sum(call["prompt_tokens"] for call in agent.llm.calls))
+            self.assertLess(totals[0], totals[1])
+            print(f"Natural-language save | scoped {totals[0]:,} vs full vault {totals[1]:,} estimated prompt tokens")
+
     def test_brief_chat_uses_same_requests_as_plain_chat(self):
         with (
             tempfile.TemporaryDirectory() as root,

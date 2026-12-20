@@ -38,6 +38,9 @@ SUBAGENT_RULES = """You are a subagent. You were given one task by a parent agen
 Do the task using your tools, then reply with a concise final report (under ~300 words) containing only
 what the parent needs: results, key facts, note names you wrote, and anything you could not do."""
 
+SAVE_RULES = """Save the requested facts as a concise Markdown note with a summary.
+Update an existing note when appropriate. Use retrieved context and read or search notes only as needed."""
+
 
 def tool(name, desc, props, required=()):
     return {"type": "function", "function": {"name": name, "description": desc, "parameters": {
@@ -82,6 +85,7 @@ VAULT_REQUEST = re.compile(
 RECALL_REQUEST = re.compile(
     r"\brecall\b|\b(?:what|which|where|who|how)\b[^.!?\n]{0,90}\b(?:my|our|did (?:i|we)|do i)\b", re.I
 )
+SAVE_REQUEST = re.compile(r"^(?:please\s+)?remember\s+(?:that|my|our)\b", re.I)
 
 
 def is_small_talk(text: str) -> bool:
@@ -126,7 +130,7 @@ class Agent:
         forced = query.startswith("/vault ")
         query = query[7:].strip() if forced else query
         mode = self._context_mode(query, forced)
-        tools = self.tools() if mode == "vault" else []
+        tools = self.tools(mode)
         parts = {"system prompt": t(self.system_prompt(query, mode=mode)),
                  "tool definitions": t(json.dumps(tools)) if tools else 0}
         return {"configured_window": self.cfg.context_tokens, "server_window": self.llm.server_context(),
@@ -156,6 +160,8 @@ class Agent:
             return "vault"
         if is_small_talk(query):
             return "plain"
+        if SAVE_REQUEST.match(query):
+            return "save"
         if VAULT_REQUEST.search(query) or any(
             re.search(rf"\b{re.escape(name).replace('-', '[- ]')}\b", query, re.I) for name in self.skills
         ):
@@ -164,7 +170,11 @@ class Agent:
             return "retrieval"
         return "plain"
 
-    def tools(self) -> list[dict]:
+    def tools(self, mode: str = "vault") -> list[dict]:
+        if mode == "save":
+            return [TOOLS[name] for name in ("write_note", "read_note", "search_memory", "link_notes")]
+        if mode != "vault":
+            return []
         names = ["search_memory", "read_note", "write_note", "related_notes", "link_notes", "load_skill"]
         if self.depth == 0 and self.cfg.allow_model_forget:
             names.append("forget_note")  # only the main agent, which can see the whole conversation
@@ -182,6 +192,8 @@ class Agent:
     def system_prompt(self, query: str, *, mode: str = "vault", include_memory: bool = True) -> str:
         if mode == "vault":
             parts = [SUBAGENT_RULES if self.depth else BASE_RULES]
+        elif mode == "save":
+            parts = [SAVE_RULES]
         else:
             parts = ["You are a helpful assistant."]
         qmd = self.vault.root / "QWEN.md"
@@ -290,9 +302,9 @@ class Agent:
     def _fit(self, user_msg: str, mode: str) -> list[dict]:
         """Build the request, compacting or rolling over first so it fits in the window."""
         rolled = False
-        tools = self.tools() if mode == "vault" else []
+        tools = self.tools(mode)
         while True:
-            history = self.history if mode == "vault" else [
+            history = self.history if tools else [
                 m for m in self.history if m["role"] != "tool" and not m.get("tool_calls")
             ]
             prompt_mode = mode
@@ -382,13 +394,21 @@ class Agent:
 
     # ---------- main loop ----------
     def ask(self, user_msg: str, *, force_vault: bool = False) -> str:
+        command, _, argument = user_msg.partition(" ")
+        if command == "/remember":
+            text = argument.strip()
+            if not text:
+                return "Use /remember followed by the fact you want to save."
+            note = self.vault.write(text[:60], text, tags=["remembered"], summary=text[:200])
+            return f"Saved [[{note.name}]]."
         if user_msg.startswith("/vault ") and user_msg[7:].strip():
             user_msg, force_vault = user_msg[7:].strip(), True
         self._active_user = {"role": "user", "content": user_msg}
         self.history.append(self._active_user)
         self._compact()
         mode = self._context_mode(user_msg, force_vault)
-        tools = self.tools() if mode == "vault" else []
+        tools = self.tools(mode)
+        available_tools = {tool["function"]["name"] for tool in tools}
         for _ in range(self.cfg.max_tool_steps):
             messages = self._fit(user_msg, mode)
             msg = self.llm.chat(messages, tools)
@@ -413,10 +433,14 @@ class Agent:
                 return content.strip()
 
             def run(c):
-                args = c["function"].get("arguments") or "{}"
+                function = c["function"]
+                name = function["name"]
+                if name not in available_tools:
+                    return f"Tool {name} is unavailable for this request."
+                args = function.get("arguments") or "{}"
                 args = json.loads(args) if isinstance(args, str) else args
-                self.log(f"[{self.name}] tool {c['function']['name']}({json.dumps(args)[:120]})")
-                return self.run_tool(c["function"]["name"], args)
+                self.log(f"[{self.name}] tool {name}({json.dumps(args)[:120]})")
+                return self.run_tool(name, args)
 
             # independent calls (e.g. several spawn_agent) run in parallel
             with ThreadPoolExecutor(max_workers=4) as ex:
