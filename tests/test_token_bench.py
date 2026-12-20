@@ -36,6 +36,54 @@ def scripted_response(client, path, body):
 
 
 class TokenBenchmarkTest(unittest.TestCase):
+    def test_brief_chat_uses_same_requests_as_plain_chat(self):
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(LLM, "_post", scripted_response),
+            patch.object(LLM, "server_context", return_value=None),
+        ):
+            cfg = Config(vault=root)
+            turns = [f"Give a brief reply number {i}." for i in range(32)]
+            plain, _, _ = run_plain(cfg, turns, [], lambda _: None)
+            agent = Agent(cfg, log=lambda _: None)
+            with closing(agent.vault.db), patch.object(
+                agent.vault, "prompt_context", side_effect=AssertionError("unexpected retrieval")
+            ):
+                for prompt in turns:
+                    agent.ask(prompt)
+                self.assertEqual(
+                    [c["prompt_tokens"] for c in agent.llm.calls],
+                    [c["prompt_tokens"] for c in plain.calls],
+                )
+                self.assertEqual(agent.vault._x("SELECT count(*) FROM chat_fts"), [(0,)])
+                self.assertEqual(agent.context_report("How does memory work?")["mode"], "plain")
+            print(f"32 casual brief turns | plain and fast path both "
+                  f"{sum(c['prompt_tokens'] for c in plain.calls):,} estimated prompt tokens")
+
+    def test_vault_override_does_not_leak_tool_messages_into_next_plain_turn(self):
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(LLM, "server_context", return_value=None),
+        ):
+            requests = []
+
+            def capture(llm, path, body):
+                requests.append(body)
+                return scripted_response(llm, path, body)
+
+            with patch.object(LLM, "_post", capture):
+                agent = Agent(Config(vault=root), log=lambda _: None)
+                with closing(agent.vault.db):
+                    agent.ask("/vault Remember my weather station uses SQLite.")
+                    self.assertIn("tools", requests[0])
+                    self.assertEqual(requests[0]["messages"][-1]["content"], "Remember my weather station uses SQLite.")
+                    self.assertIsNotNone(agent.vault.get("Weather station"))
+                    agent.ask("Give a brief reply.")
+                    self.assertNotIn("tools", requests[-1])
+                    self.assertFalse(any(
+                        m["role"] == "tool" or m.get("tool_calls") for m in requests[-1]["messages"]
+                    ))
+
     def test_compaction_and_tool_overhead_across_conversation_lengths(self):
         with tempfile.TemporaryDirectory() as root:
             mkdtemp = tempfile.mkdtemp

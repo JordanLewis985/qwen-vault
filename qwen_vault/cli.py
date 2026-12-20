@@ -49,7 +49,7 @@ def main() -> None:
         task = sys.stdin.read() if a.task == "-" else a.task
         agent = Agent(cfg, depth=a.depth, name="sub" if a.depth else "main")
         agent.auto_prune()
-        print(agent.ask(task))
+        print(agent.ask(task, force_vault=True))
     elif a.cmd == "prune":
         days = a.days if a.days is not None else cfg.forget_after_days
         if not days:
@@ -69,11 +69,11 @@ def main() -> None:
         print(f"context window: {rep['window_used']} tokens  (config.toml: {rep['configured_window']}, "
               f"server: {sw if sw else 'unknown; Ollama reports it once the model is loaded'})")
         print(f"  kept free for the reply: {rep['reply_reserve']}   prompt budget: {rep['prompt_budget']}")
-        print(f"  baseline sent with every message: ~{rep['baseline_total']} tokens")
+        print(f"  {rep['mode']} request before chat history: ~{rep['baseline_total']} tokens")
         for k, v in rep["baseline"].items():
             print(f"    {k:<28}{v:>6}")
         print(f"  caps: retrieved memory {rep['memory_budget']}, recent history {rep['history_budget']} "
-              "(older turns are summarised past this)")
+              "(older turns move into the searchable archive)")
     elif a.cmd == "search":
         agent = Agent(cfg)
         for n, s_ in agent.vault.search(a.query):
@@ -101,7 +101,7 @@ def main() -> None:
         agent = Agent(cfg)
         agent.auto_prune()
         print(f"qwen-vault | model {cfg.model} @ {cfg.base_url} | {len(agent.vault.names())} notes | "
-              "/remember <text>, /search <q>, /new, /quit")
+              "/remember <text>, /search <q>, /vault <message>, /new, /quit")
         while True:
             try:
                 line = input("\nyou> ").strip()

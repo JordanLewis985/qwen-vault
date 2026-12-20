@@ -72,6 +72,16 @@ TOOLS = {
 THINK = re.compile(r"<think>.*?</think>\s*", re.S)
 TEXT_TOOL_CALL = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
 SMALL_TALK = {"hi", "hello", "hey", "thanks", "thank you"}
+VAULT_REQUEST = re.compile(
+    r"\[\[|\b(?:vault|subagents?|remember|for later|delegate|load_skill)\b"
+    r"|\b(?:save|search|read|write|forget|link|find)\b[^.!?\n]{0,50}\b(?:notes?|memories)\b"
+    r"|\breview (?:this|my|the) code\b"
+    r"|^(?:my (?:name|current project)\b|decision\b)",
+    re.I,
+)
+RECALL_REQUEST = re.compile(
+    r"\brecall\b|\b(?:what|which|where|who|how)\b[^.!?\n]{0,90}\b(?:my|our|did (?:i|we)|do i)\b", re.I
+)
 
 
 def is_small_talk(text: str) -> bool:
@@ -90,6 +100,7 @@ class Agent:
         self.session_id = datetime.now().strftime("%Y-%m-%d %H%M") + "-" + uuid.uuid4().hex[:4]
         self.conversation_id = uuid.uuid4().hex
         self._active_user: dict | None = None
+        self._has_archived_turns = False
         self.log = log or (lambda msg: print(msg, file=sys.stderr))
         self.rollovers = 0
 
@@ -112,16 +123,16 @@ class Agent:
         """Where the prompt's tokens go before any chat history (estimates, calibrated after the first request)."""
         r = self.llm.token_ratio
         t = lambda s: int(approx_tokens(s) * r)
-        qmd = self.vault.root / "QWEN.md"
-        skills = "" if is_small_talk(query) else "\n".join(f"- {s.name}: {s.description}" for s in self.skills.values())
-        mem, excerpts = self._memory(query)
-        parts = {"rules": t(SUBAGENT_RULES if self.depth else BASE_RULES),
-                 "QWEN.md": t(qmd.read_text(encoding="utf-8")) if qmd.exists() else 0,
-                 "skill list": t(skills), "tool definitions": t(json.dumps(self.tools(query))),
-                 f"memory for {query!r}": t(mem), "earlier chat": t(excerpts)}
+        forced = query.startswith("/vault ")
+        query = query[7:].strip() if forced else query
+        mode = self._context_mode(query, forced)
+        tools = self.tools() if mode == "vault" else []
+        parts = {"system prompt": t(self.system_prompt(query, mode=mode)),
+                 "tool definitions": t(json.dumps(tools)) if tools else 0}
         return {"configured_window": self.cfg.context_tokens, "server_window": self.llm.server_context(),
                 "window_used": self.window, "reply_reserve": self.window - self.usable_tokens,
-                "prompt_budget": self.usable_tokens, "baseline": parts, "baseline_total": sum(parts.values()),
+                "prompt_budget": self.usable_tokens, "mode": mode,
+                "baseline": parts, "baseline_total": sum(parts.values()),
                 "history_budget": self._budget(self.cfg.history_budget_tokens, 0.4),
                 "memory_budget": self._budget(self.cfg.memory_budget_tokens, 0.25)}
 
@@ -140,9 +151,20 @@ class Agent:
         return lines
 
     # ---------- prompt assembly ----------
-    def tools(self, query: str = "") -> list[dict]:
+    def _context_mode(self, query: str, force_vault: bool) -> str:
+        if force_vault or self.depth or not self.cfg.plain_chat_fast_path:
+            return "vault"
         if is_small_talk(query):
-            return []
+            return "plain"
+        if VAULT_REQUEST.search(query) or any(
+            re.search(rf"\b{re.escape(name).replace('-', '[- ]')}\b", query, re.I) for name in self.skills
+        ):
+            return "vault"
+        if self._has_archived_turns or self.rolling_summary or RECALL_REQUEST.search(query):
+            return "retrieval"
+        return "plain"
+
+    def tools(self) -> list[dict]:
         names = ["search_memory", "read_note", "write_note", "related_notes", "link_notes", "load_skill"]
         if self.depth == 0 and self.cfg.allow_model_forget:
             names.append("forget_note")  # only the main agent, which can see the whole conversation
@@ -157,20 +179,25 @@ class Agent:
         chat_budget = int(min(self.cfg.chat_recall_tokens, self.usable_tokens * 0.1) / self.llm.token_ratio)
         return self.vault.prompt_context(query, self.conversation_id, memory_budget, chat_budget)
 
-    def system_prompt(self, query: str, *, include_memory: bool = True) -> str:
-        parts = [SUBAGENT_RULES if self.depth else BASE_RULES]
+    def system_prompt(self, query: str, *, mode: str = "vault", include_memory: bool = True) -> str:
+        if mode == "vault":
+            parts = [SUBAGENT_RULES if self.depth else BASE_RULES]
+        else:
+            parts = ["You are a helpful assistant."]
         qmd = self.vault.root / "QWEN.md"
         if qmd.exists():
-            parts.append("# QWEN.md (standing instructions)\n" + qmd.read_text(encoding="utf-8"))
-        if self.skills and not is_small_talk(query):
+            standing = qmd.read_text(encoding="utf-8").strip()
+            if standing:
+                parts.append(standing)
+        if mode == "vault" and self.skills and not is_small_talk(query):
             parts.append("# Skills\n" + "\n".join(f"- {s.name}: {s.description}" for s in self.skills.values()))
-        if include_memory:
+        if include_memory and mode != "plain":
             mem, excerpts = self._memory(query)
             if mem:
                 parts.append("# Memory (retrieved for this message)\n" + mem)
             if excerpts:
                 parts.append("# Earlier chat excerpts\n" + excerpts)
-        if self.rolling_summary:
+        if self.rolling_summary and mode != "plain":
             parts.append("# Earlier in this conversation\n" + self.rolling_summary)
         return "\n\n".join(parts)
 
@@ -206,6 +233,7 @@ class Agent:
             if not (is_small_talk(exchange[0]["content"]) and len(text) <= 160):
                 turns.append(text)
         self.vault.archive_turns(self.conversation_id, turns)
+        self._has_archived_turns |= bool(turns)
         self.history = self.history[cut:]
         self.log(f"[{self.name}] archived {len(turns)} exchanges for retrieval")
         return True
@@ -259,17 +287,23 @@ class Agent:
             return f"[... {len(text) - limit} earlier characters not shown]\n" + text[-limit:]
         return text[:limit] + f"\n[... cut {len(text) - limit} characters to fit the context window]"
 
-    def _fit(self, user_msg: str) -> list[dict]:
+    def _fit(self, user_msg: str, mode: str) -> list[dict]:
         """Build the request, compacting or rolling over first so it fits in the window."""
         rolled = False
-        tools = self.tools(user_msg)
+        tools = self.tools() if mode == "vault" else []
         while True:
-            messages = [{"role": "system", "content": self.system_prompt(user_msg)}] + self.history
+            history = self.history if mode == "vault" else [
+                m for m in self.history if m["role"] != "tool" and not m.get("tool_calls")
+            ]
+            prompt_mode = mode
+            if mode == "plain" and (self._has_archived_turns or self.rolling_summary) and not is_small_talk(user_msg):
+                prompt_mode = "retrieval"
+            messages = [{"role": "system", "content": self.system_prompt(user_msg, mode=prompt_mode)}] + history
             if self._est(messages, tools) <= self.usable_tokens:
                 return messages
             if self._compact(force=True):
                 continue
-            messages[0]["content"] = self.system_prompt(user_msg, include_memory=False)
+            messages[0]["content"] = self.system_prompt(user_msg, mode=prompt_mode, include_memory=False)
             if self._est(messages, tools) <= self.usable_tokens:
                 return messages
             if rolled or len(self.history) <= 1:
@@ -347,18 +381,22 @@ class Agent:
         return report[:6000]
 
     # ---------- main loop ----------
-    def ask(self, user_msg: str) -> str:
+    def ask(self, user_msg: str, *, force_vault: bool = False) -> str:
+        if user_msg.startswith("/vault ") and user_msg[7:].strip():
+            user_msg, force_vault = user_msg[7:].strip(), True
         self._active_user = {"role": "user", "content": user_msg}
         self.history.append(self._active_user)
         self._compact()
+        mode = self._context_mode(user_msg, force_vault)
+        tools = self.tools() if mode == "vault" else []
         for _ in range(self.cfg.max_tool_steps):
-            messages = self._fit(user_msg)
-            msg = self.llm.chat(messages, self.tools(user_msg))
+            messages = self._fit(user_msg, mode)
+            msg = self.llm.chat(messages, tools)
             content = THINK.sub("", msg.get("content") or "")
-            calls = msg.get("tool_calls") or []
+            calls = (msg.get("tool_calls") or []) if tools else []
             if msg.get("_finish") == "length" and not calls:
-                content = self._continue(user_msg, content, msg.get("_reasoning", 0))
-            if not calls:  # fallback when the server doesn't parse Qwen's <tool_call> tags
+                content = self._continue(user_msg, content, msg.get("_reasoning", 0), mode)
+            if tools and not calls:  # fallback when the server doesn't parse Qwen's <tool_call> tags
                 for i, m in enumerate(TEXT_TOOL_CALL.findall(content)):
                     try:
                         j = json.loads(m)
@@ -388,7 +426,7 @@ class Agent:
                                      "name": c["function"]["name"], "content": self._clip(r, 0.25)})
         return "(stopped: too many tool steps)"
 
-    def _continue(self, user_msg: str, partial: str, thought: int = 0) -> str:
+    def _continue(self, user_msg: str, partial: str, thought: int, mode: str) -> str:
         """The reply hit the token limit: ask for the rest and stitch the pieces together."""
         text = partial
         for i in range(self.cfg.max_continuations):
@@ -397,10 +435,10 @@ class Agent:
                         "Your last reply was cut off. Continue exactly where it stopped, without repeating anything."}
             self.history += [{"role": "assistant", "content": self._clip(text, 0.3, keep_end=True)}, ask_more]
             before = self.rollovers
-            messages = self._fit(user_msg)
+            messages = self._fit(user_msg, mode)
             if self.rollovers != before:  # new session: give it the partial reply again so it can continue
                 self.history += [{"role": "assistant", "content": self._clip(text, 0.3, keep_end=True)}, ask_more]
-                messages = self._fit(user_msg)
+                messages = self._fit(user_msg, mode)
             msg = self.llm.chat(messages)
             # drop the scaffolding so history holds one stitched reply
             if len(self.history) >= 2 and self.history[-1] is ask_more:
@@ -416,6 +454,6 @@ class Agent:
         if not text.strip():
             why = ("it spent its whole output budget thinking" if thought else "it hit the token limit before writing anything")
             text = (f"(No answer: {why}. The model's context window is {self.window} tokens and this prompt used about "
-                    f"{self._est(self._fit(user_msg), self.tools())} of them. Raise the window on the server "
+                    f"{self._est(self._fit(user_msg, mode))} of them. Raise the window on the server "
                     "(Ollama: OLLAMA_CONTEXT_LENGTH) or ask for a shorter answer.)")
         return text

@@ -112,6 +112,17 @@ The API is plain HTTP + JSON if you want to script it: `POST /api/chat` with
 
 ## Long chats: no manual restarts
 
+Interactive chat defaults to a plain-chat fast path. While recent history fits, ordinary messages send
+only the chat history and standing instructions. The agent skips vault retrieval, tool definitions and
+transcript writes on this path. When older exchanges are archived, later turns can retrieve relevant
+excerpts without sending tool definitions. Memory-related questions can request retrieval earlier.
+
+Explicit requests to save memories, use notes or delegate work enable the vault tools for that message.
+Type `/vault <message>` in terminal or browser chat to enable them for any turn. `run` and subagents use
+the vault tools by default. Set `plain_chat_fast_path = false` for automatic vault tools on every turn.
+For durable memory across conversations, explicitly ask Qwen to remember a fact or use `/remember` in the
+terminal. Casual early turns may end before any chat passages move to storage.
+
 You never need to start a new chat because the old one is full. Every request is checked against
 `context_tokens` (minus `reply_reserve_tokens` kept free for the answer) before it is sent:
 

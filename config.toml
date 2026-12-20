@@ -16,6 +16,7 @@ max_continuations = 4         # a reply cut off at the token limit is continued 
 memory_budget_tokens = 4000   # retrieved notes injected per message
 history_budget_tokens = 1800  # older turns move to the local searchable chat archive
 chat_recall_tokens = 420      # maximum budget for excerpts from older turns
+plain_chat_fast_path = true  # brief chat skips retrieval and tools; /vault <message> forces vault tools
 
 max_agent_depth = 2           # main -> sub -> sub-sub
 max_tool_steps = 12
