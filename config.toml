@@ -14,7 +14,8 @@ context_tokens = 32768        # MUST match the server's window. Ollama defaults 
 reply_reserve_tokens = 4096   # kept free for the reply; prompts are trimmed/compacted/rolled over to fit the rest
 max_continuations = 4         # a reply cut off at the token limit is continued automatically this many times
 memory_budget_tokens = 4000   # retrieved notes injected per message
-history_budget_tokens = 8000  # beyond this, old turns are summarised into vault/sessions/
+history_budget_tokens = 1800  # older turns move to the local searchable chat archive
+chat_recall_tokens = 420      # maximum budget for excerpts from older turns
 
 max_agent_depth = 2           # main -> sub -> sub-sub
 max_tool_steps = 12

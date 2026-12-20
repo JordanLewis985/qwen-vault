@@ -24,7 +24,8 @@ class Config:
     max_reply_tokens: int = 0      # sent as max_tokens if > 0; 0 = server default
     max_continuations: int = 4     # a reply cut off by the token limit is continued up to this many times
     memory_budget_tokens: int = 4000   # max tokens of retrieved notes injected per turn
-    history_budget_tokens: int = 8000  # older turns get summarised into the vault past this
+    history_budget_tokens: int = 1800  # target for recent verbatim history
+    chat_recall_tokens: int = 420     # maximum older-chat excerpts injected per request
     max_agent_depth: int = 2       # subagents may spawn subagents this many levels deep
     max_tool_steps: int = 12       # tool calls per turn before the agent must answer
     subagent_mode: str = "inprocess"   # "inprocess" or "subprocess"

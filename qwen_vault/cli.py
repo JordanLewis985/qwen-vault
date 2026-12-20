@@ -33,7 +33,7 @@ def main() -> None:
     r = sp.add_parser("run"); r.add_argument("task", help="task text, or - for stdin"); r.add_argument("--depth", type=int, default=0)
     s = sp.add_parser("search"); s.add_argument("query")
     sp.add_parser("index")
-    cx = sp.add_parser("context"); cx.add_argument("query", nargs="?", default="hello")
+    cx = sp.add_parser("context"); cx.add_argument("query", nargs="?", default="project status")
     g = sp.add_parser("graph"); g.add_argument("--export", help="write the graph to .graphml, .gexf or .json")
     p = sp.add_parser("prune"); p.add_argument("--days", type=float); p.add_argument("--dry-run", action="store_true")
     p.add_argument("--all-folders", action="store_true", help="ignore forget_folders; any unpinned note is eligible")

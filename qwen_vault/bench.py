@@ -10,7 +10,7 @@ whether the answer contains every expected word (case-insensitive).
 
 The vault run uses a throwaway copy of your vault (and its own fresh SQLite index), so it never touches your real notes.
 Measured per request: prompt tokens (from the server's usage field; estimated if missing),
-completion tokens and wall time. Totals include subagent and compaction requests.
+completion tokens and wall time. Totals include compaction and in-process subagent chat requests.
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import argparse
 import json
 import shutil
 import tempfile
-import time
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
@@ -77,7 +77,7 @@ def run_plain(cfg, turns, recall, log):
     return llm, rows, answers
 
 
-def run_vault(cfg, turns, recall, log):
+def run_vault(cfg, turns, recall, log, *, fresh_recall=True):
     tmp = Path(tempfile.mkdtemp(prefix="qv-bench-"))
     shutil.copytree(cfg.vault, tmp / "vault", ignore=shutil.ignore_patterns(".index", "Session *.md"))
     cfg = replace(cfg, vault=str(tmp / "vault"))
@@ -90,17 +90,18 @@ def run_vault(cfg, turns, recall, log):
         rows.append(agent.llm.calls[n:])
         return reply
 
-    for t in turns:
-        log(f"  vault  turn {len(rows) + 1}: {t[:60]}")
-        say(t)
-    # Recall happens in a NEW conversation: history is gone, only the vault remains.
-    agent = Agent(cfg, vault=agent.vault, llm=agent.llm, log=agent.log)
-    answers = []
-    for r in recall:
-        log(f"  vault  recall (new conversation): {r['q']}")
-        answers.append(say(r["q"]))
-    notes = sorted(p.name for p in (tmp / "vault" / "memory").glob("*.md"))
-    return agent.llm, rows, answers, tmp, notes, agent.vault.stats()
+    with closing(agent.vault.db):
+        for t in turns:
+            log(f"  vault  turn {len(rows) + 1}: {t[:60]}")
+            say(t)
+        if fresh_recall:
+            agent = Agent(cfg, vault=agent.vault, llm=agent.llm, log=agent.log)
+        answers = []
+        for r in recall:
+            log(f"  vault  recall: {r['q']}")
+            answers.append(say(r["q"]))
+        notes = sorted(p.name for p in (tmp / "vault" / "memory").glob("*.md"))
+        return agent.llm, rows, answers, tmp, notes, agent.vault.stats()
 
 
 def score(answers, recall):
@@ -118,9 +119,25 @@ def summarise(name, llm, rows, answers, recall):
         "largest_prompt": max((c["prompt_tokens"] for c in llm.calls), default=0),
         "seconds_total": round(sum(c["seconds"] for c in llm.calls), 1),
         "prompt_tokens_per_turn": per_turn,
+        "completion_tokens_per_turn": [sum(c["completion_tokens"] for c in r) for r in rows],
+        "requests_per_turn": [len(r) for r in rows],
         "recall_correct": f"{sum(ok)}/{len(ok)}",
         "recall": [{"q": r["q"], "ok": o, "answer": a[:200]} for r, o, a in zip(recall, ok, answers)],
         "estimated_tokens": any(c["estimated"] for c in llm.calls),
+    }
+
+
+def compare(plain, vault):
+    cumulative = 0
+    saved = []
+    for plain_tokens, vault_tokens in zip(plain["prompt_tokens_per_turn"], vault["prompt_tokens_per_turn"], strict=True):
+        cumulative += plain_tokens - vault_tokens
+        saved.append(cumulative)
+    return {
+        "cumulative_prompt_tokens_saved_per_turn": saved,
+        "first_turn_with_prompt_savings": next((i for i, n in enumerate(saved, 1) if n > 0), None),
+        "prompt_tokens_saved": cumulative,
+        "chat_tokens_saved": cumulative + plain["completion_tokens_total"] - vault["completion_tokens_total"],
     }
 
 
@@ -129,6 +146,8 @@ def main(argv=None):
     ap.add_argument("--config")
     ap.add_argument("--mode", choices=["both", "plain", "vault"], default="both")
     ap.add_argument("--script", help="JSON script file (see module docstring)")
+    ap.add_argument("--recall", choices=["same", "fresh"], default="same",
+                    help="keep the conversation for token comparisons, or reset vault chat for memory recall")
     ap.add_argument("--filler", type=int, default=4, help="padding turns between facts and recall questions")
     ap.add_argument("--out", default="bench-results.json")
     a = ap.parse_args(argv)
@@ -140,14 +159,27 @@ def main(argv=None):
 
     results = []
     if a.mode in ("both", "plain"):
-        print("Plain chat (full history every turn):"); t = time.time()
+        print("Plain chat (full history every turn):")
         results.append(summarise("plain", *run_plain(cfg, turns, recall, log), recall))
     if a.mode in ("both", "vault"):
         print("\nqwen-vault (retrieved memory, compaction, tools):")
-        llm, rows, answers, tmp, notes, gstats = run_vault(cfg, turns, recall, log)
+        llm, rows, answers, tmp, notes, gstats = run_vault(
+            cfg, turns, recall, log, fresh_recall=a.recall == "fresh"
+        )
         r = summarise("vault", llm, rows, answers, recall)
         r["notes_written"], r["vault_copy"], r["graph"] = notes, str(tmp), gstats
+        r["recall_session"] = a.recall
         results.append(r)
+
+    if a.recall == "same" and len(results) == 2:
+        comparison = compare(*results)
+        results[1]["comparison_with_plain"] = comparison
+        print(f"\nCumulative savings (negative values mean extra tokens): "
+              f"{comparison['prompt_tokens_saved']:+,} prompt, {comparison['chat_tokens_saved']:+,} prompt + completion")
+        first = comparison["first_turn_with_prompt_savings"]
+        print(f"First turn with cumulative prompt savings: {first if first is not None else 'none'}")
+
+    Path(a.out).write_text(json.dumps(results, indent=2), encoding="utf-8")
 
     print("\n" + "=" * 72)
     keys = [("prompt tokens, total", "prompt_tokens_total"), ("largest single prompt", "largest_prompt"),
@@ -159,7 +191,7 @@ def main(argv=None):
     for r in results:
         print(f"\n{r['mode']} prompt tokens per turn: {r['prompt_tokens_per_turn']}")
         for x in r["recall"]:
-            print(f"  [{'ok' if x['ok'] else 'MISS'}] {x['q']} -> {x['answer'][:90]!r}")
+            print(f"  [{'ok' if x['ok'] else 'MISS'}] {x['q']} -> {x['answer'][:90]!a}")
         if r.get("notes_written") is not None:
             print(f"  notes the model saved: {r['notes_written']}")
             g = r["graph"]
@@ -167,5 +199,4 @@ def main(argv=None):
                   f"{g['components']} connected groups, orphans {len(g['orphans'])}")
     if any(r["estimated_tokens"] for r in results):
         print("\n(note: server sent no usage numbers, token counts are estimates)")
-    Path(a.out).write_text(json.dumps(results, indent=2))
     print(f"\nFull results: {a.out}")

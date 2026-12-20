@@ -56,7 +56,7 @@ Each request is built from:
 | Skill list: name + one-line description | SKILL.md frontmatter | ~1 line per skill |
 | Full skill body, via `load_skill` | SKILL.md body, on demand | only when used |
 | Notes retrieved for the current message | (memory) | capped by `memory_budget_tokens` |
-| Rolling summary of older turns | auto-compaction | old turns archived to `vault/sessions/` |
+| Matching excerpts from older turns | chat retrieval | capped by `chat_recall_tokens` |
 | Recent turns verbatim | | capped by `history_budget_tokens`; rolls over to a new session if the window fills |
 
 Retrieval: SQLite FTS5 (BM25, stemmed) over title, tags, summary and body, plus cosine similarity if
@@ -82,8 +82,8 @@ works in Obsidian. `relation` edges are typed (`part_of`, `decided_by`, `contrad
 SQL; Qwen adds them with the `link_notes` tool, and they survive edits to the notes. On load, the edges table
 becomes a NetworkX `DiGraph` used for retrieval, `related_notes`, and `python -m qwen_vault graph`.
 
-Indexing is incremental: only files whose modified time changed are re-parsed. Delete `.index/` any time to
-rebuild from the markdown (you'd lose `relation` edges, so back up `vault.db` if you rely on them).
+Indexing is incremental. Only files whose modified time changed are re-parsed. Markdown note indexes can
+be rebuilt from the files. Back up `vault.db` to retain typed relations and archived chat passages.
 
 ## Web UI
 
@@ -115,8 +115,12 @@ The API is plain HTTP + JSON if you want to script it: `POST /api/chat` with
 You never need to start a new chat because the old one is full. Every request is checked against
 `context_tokens` (minus `reply_reserve_tokens` kept free for the answer) before it is sent:
 
-1. **Compaction.** Once recent turns pass `history_budget_tokens`, the older half is summarised into a
-   rolling summary and appended to the session note in `vault/sessions/`.
+1. **Chat retrieval.** The agent keeps the recent exchange for follow-ups and uses
+   `history_budget_tokens` (1,800 by default) as a target for additional verbatim history. Older complete
+   exchanges are split into overlapping passages in SQLite. Tool results and brief greetings or thanks are
+   left out of this archive. For each request, the agent retrieves up to three passages from the same
+   conversation and caps them at `chat_recall_tokens` (420 by default). Set it to zero to disable excerpt
+   injection. This path makes no chat-model calls to summarize history.
 2. **Rollover.** If the prompt still won't fit (usually one turn with lots of tool results), the agent writes a
    handoff to the current session note (what you want, decisions, open tasks, last few turns), starts a new
    session note linked to the old one (`[[Session ...]]` plus a `continues` edge in the graph), and carries on
@@ -125,10 +129,15 @@ You never need to start a new chat because the old one is full. Every request is
 3. **Cut-off replies.** If a reply stops because it hit the token limit (`finish_reason: length`), the agent asks
    Qwen to continue where it stopped and stitches the pieces into one answer (up to `max_continuations` times).
 
-Memory is unaffected by any of this: notes live in the vault, not the chat, and the notes relevant to each
-message are retrieved fresh every time, in the old session or the new one. The only thing a rollover drops is
-the verbatim recent turns, and those are replaced by the handoff summary. The old session notes stay searchable
-(and age out after `forget_after_days`, see below).
+Durable Markdown notes remain searchable across conversations. Archived chat excerpts are scoped to the active
+conversation, including its rollovers. Starting a new conversation keeps access to durable Markdown notes.
+Older handoff notes in `vault/sessions/` stay searchable and can age out after `forget_after_days`.
+
+Keyword search works with SQLite alone. Set `embed_model` to an installed embedding model such as
+`nomic-embed-text` to add semantic matching for newly archived passages. Qwen Vault ranks by keywords and
+vector similarity, then sends only the selected text excerpts to the chat model. Older passages without
+vectors remain searchable by keyword. Chat passages and their vectors live in `vault/.index/vault.db`,
+outside Obsidian's Markdown views. The note-pruning settings apply to Markdown notes.
 
 Budgets for retrieved notes, history and tool results are capped to a share of the window, so small windows
 work too. Token counts are estimated, then corrected using the numbers your server reports.
@@ -154,14 +163,11 @@ frontmatter) and drops out of the index, search and graph. `python -m qwen_vault
 - **Time decides.** Every time a note is read, searched for, written, or injected into context, its
   `last_accessed` time is updated. When a chat starts, notes in `forget_folders` that haven't been used for
   `forget_after_days` are archived. The default is 30 days and only `sessions/`, because session logs pile up
-  as old turns are compacted. Add `"memory"` to the list to let unused facts age out too, or set
+  as chats hand off. Add `"memory"` to the list to let unused facts age out too, or set
   `forget_after_days = 0` to turn it off. `python -m qwen_vault prune --dry-run` shows what would go;
   `--days N` and `--all-folders` override the config for one run.
 
 Pinned notes, `QWEN.md` and skills are never forgotten. Editing a note by hand counts as using it.
-
-There is no automatic "new chat" when one fills up: older turns are summarised into a rolling summary and
-appended to `vault/sessions/`, so the same chat keeps going. `/new` in `chat` starts a fresh one on purpose.
 
 ## Subagents
 
@@ -188,24 +194,34 @@ stripped before they go into history, so reasoning doesn't eat the context windo
 vault/
   QWEN.md                 standing instructions (always loaded)
   memory/*.md             facts, preferences, findings (frontmatter: title, tags, summary, pinned)
-  sessions/*.md           auto summaries of compacted conversation
+  sessions/*.md           conversation handoff notes
   skills/<name>/SKILL.md  frontmatter name + description; body loaded on demand
   archive/                forgotten notes (not indexed; `restore` moves them back)
-  .index/vault.db         SQLite: notes, full-text index, graph edges, embeddings
+  .index/vault.db         SQLite: note indexes, graph edges, embeddings, archived chat passages
 ```
 
 ## Benchmark: with vs without the vault
 
 ```
 python -m qwen_vault bench
+python -m qwen_vault bench --recall fresh
+python -m unittest discover -s tests -v
 ```
 
-Runs the same scripted conversation twice against your model: once as a plain chat that resends the full
-history every turn, once through qwen-vault. The script plants a few facts, pads the chat with long answers,
-then asks recall questions. In the vault run, recall happens in a **new conversation**, so the only way to
-answer is from memory the model saved. It prints the memory graph's size (notes, link and relation edges), prompt tokens per turn, totals, the largest single prompt,
-time, and recall score, and writes everything to `bench-results.json`. The vault run uses a temporary copy of
-your vault. Options: `--mode plain|vault`, `--filler N` (more padding = bigger difference), `--script file.json`.
+The default benchmark runs the same scripted conversation through plain full-history chat and qwen-vault.
+Both keep their active conversation through recall. The report shows cumulative prompt savings, the first
+turn with a cumulative saving, combined prompt and completion savings, and recall scores.
+See `bench-results.json` for per-turn tokens and request counts. Use `--recall fresh` to reset the vault
+conversation before recall and test persisted memory independently. The vault run uses a temporary copy.
+
+Use `--mode plain` or `--mode vault` for a single run, `--filler N` to pad the built-in conversation,
+and `--script file.json` for a longer custom workload. Keep the plain conversation within the server's
+context window for a full-history comparison. Chat totals include compaction and in-process subagents.
+Embedding calls and subprocess subagent requests are outside those totals.
+
+The offline test uses fixed model replies to check prompt overhead and long-chat break-even without Ollama.
+Its token estimates measure the application paths with a controlled workload. Use a live run to measure
+your server's token usage and recall.
 
 ## Chat commands
 

@@ -10,7 +10,7 @@ Each note may start with YAML-style frontmatter:
     ---
     Body text with [[wikilinks]] to other notes and #inline-tags.
 
-Storage (vault/.index/vault.db, rebuilt from the .md files at any time, so it is safe to delete):
+Storage (vault/.index/vault.db; note indexes can be rebuilt from Markdown):
   notes       one row per note: name, path, title, summary, tags, pinned, mtime
   notes_fts   SQLite FTS5 full-text index (BM25 ranking, porter stemming)
   edges       the note graph: src, dst, kind, relation, weight
@@ -18,6 +18,7 @@ Storage (vault/.index/vault.db, rebuilt from the .md files at any time, so it is
                 kind "relation" typed edges added with link_notes(); these live only in SQL
   embeddings  cached vectors per note (only if embed_model is set)
   access      per note: created, last_accessed, access_count (drives forgetting)
+  chat_fts    older conversation passages, searchable within the originating chat
 
 Forgetting: forget() moves a note to vault/archive/ (never a hard delete) and drops it from the
 index; prune() does that for notes nobody has used in N days. Pinned notes are never forgotten.
@@ -62,6 +63,13 @@ def slugify(title: str) -> str:
 
 def tokenize(text: str) -> list[str]:
     return [w for w in WORD.findall(text.lower()) if w not in STOP and len(w) > 1]
+
+
+def cosine(left: list[float], right: list[float]) -> float:
+    if len(left) != len(right):
+        return 0.0
+    norm = math.hypot(*left) * math.hypot(*right)
+    return sum(a * b for a, b in zip(left, right)) / norm if norm else 0.0
 
 
 def parse_frontmatter(text: str) -> tuple[dict, str]:
@@ -113,6 +121,11 @@ CREATE TABLE IF NOT EXISTS notes(
   pinned INTEGER DEFAULT 0, mtime REAL);
 CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
   name, title, tags, summary, body, tokenize='porter unicode61');
+CREATE VIRTUAL TABLE IF NOT EXISTS chat_fts USING fts5(
+  conversation UNINDEXED, passage, tokenize='porter unicode61');
+CREATE TABLE IF NOT EXISTS chat_vectors(
+  passage_id INTEGER PRIMARY KEY, conversation TEXT NOT NULL, model TEXT NOT NULL, vector TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS chat_vectors_scope ON chat_vectors(conversation, model);
 CREATE TABLE IF NOT EXISTS edges(
   src TEXT NOT NULL, dst TEXT NOT NULL, kind TEXT NOT NULL, relation TEXT DEFAULT '',
   weight REAL DEFAULT 1.0, created TEXT, PRIMARY KEY(src, dst, kind, relation));
@@ -328,7 +341,7 @@ class Vault:
 
     # ---------- search ----------
     def _fts(self, query: str, limit: int = 50) -> dict[str, float]:
-        toks = tokenize(query)
+        toks = list(dict.fromkeys(tokenize(query)))[:32]
         if not toks:
             return {}
         q = " OR ".join(f'"{t}"' for t in toks)
@@ -338,16 +351,15 @@ class Vault:
         return {n: -s for n, s in rows}  # FTS5 bm25: lower is better
 
     def search(self, query: str, k: int = 8, tags: list[str] | None = None,
-               pinned: bool = False) -> list[tuple[Note, float]]:
+               pinned: bool = False, *, query_vector: list[float] | None = None) -> list[tuple[Note, float]]:
         scores = self._fts(query)
         if scores:
             top = max(scores.values()) or 1
             scores = {n: s / top for n, s in scores.items()}
         if self._emb and self.llm:
-            qv = self.llm.embed([query])[0]
-            qn = math.sqrt(sum(a * a for a in qv)) or 1
+            qv = self.llm.embed([query])[0] if query_vector is None else query_vector
             for name, v in self._emb.items():
-                cos = sum(a * b for a, b in zip(qv, v)) / (qn * (math.sqrt(sum(b * b for b in v)) or 1))
+                cos = cosine(qv, v)
                 if cos > 0.3:
                     scores[name] = scores.get(name, 0) + cos
         # spreading activation over the NetworkX graph: up to 2 hops from the top hits
@@ -372,10 +384,10 @@ class Vault:
             res = [(n, s) for n, s in res if n.tags & set(tags)]
         return sorted(res, key=lambda x: -x[1])[:k]
 
-    def context_for(self, query: str, budget_tokens: int) -> str:
+    def context_for(self, query: str, budget_tokens: int, *, query_vector: list[float] | None = None) -> str:
         """Relevant notes packed into a token budget (full body if it fits, else summary)."""
         parts, used, injected = [], 0, []
-        for note, _ in self.search(query, k=12, pinned=True):
+        for note, _ in self.search(query, k=4, pinned=True, query_vector=query_vector):
             full = note.render(full=True)
             text = full if used + approx_tokens(full) <= budget_tokens else note.render(full=False)
             if used + approx_tokens(text) > budget_tokens:
@@ -384,6 +396,90 @@ class Vault:
             injected.append(note.name)
         self.touch(injected)
         return "\n".join(parts)
+
+    def archive_turns(self, conversation: str, turns: list[str]) -> None:
+        """Index passages with overlap so a fact can span a chunk boundary."""
+        passages = []
+        for turn in turns:
+            for start in range(0, len(turn), 800):
+                passages.append(turn[start:start + 960])
+                if start + 960 >= len(turn):
+                    break
+        batches = [passages[start:start + 32] for start in range(0, len(passages), 32)]
+        encoded = [(batch, self._optional_embeddings(batch)) for batch in batches]
+        if not encoded:
+            return
+        with self.lock, self.db:
+            for batch, vectors in encoded:
+                for i, passage in enumerate(batch):
+                    cursor = self.db.execute("INSERT INTO chat_fts VALUES (?, ?)", (conversation, passage))
+                    if i < len(vectors):
+                        self.db.execute("INSERT INTO chat_vectors VALUES (?, ?, ?, ?)",
+                                        (cursor.lastrowid, conversation, self.llm.cfg.embed_model,
+                                         json.dumps(vectors[i])))
+
+    def _optional_embeddings(self, texts: list[str]) -> list[list[float]]:
+        if not self.llm or not self.llm.cfg.embed_model:
+            return []
+        try:
+            vectors = self.llm.embed(texts)
+            return vectors if vectors and len(vectors) == len(texts) else []
+        except (OSError, ValueError, KeyError):
+            return []  # keyword retrieval still works when embeddings are unavailable
+
+    def prompt_context(self, query: str, conversation: str, note_budget: int, chat_budget: int) -> tuple[str, str]:
+        # Use one query embedding for both note and transcript retrieval.
+        vectors = self._optional_embeddings([query[:1200] + query[1200:][-800:]]) if self._emb or (
+            chat_budget > 0 and self.llm and self.llm.cfg.embed_model and self._x(
+                "SELECT 1 FROM chat_vectors WHERE conversation = ? AND model = ? LIMIT 1",
+                (conversation, self.llm.cfg.embed_model),
+            )
+        ) else []
+        vector = vectors[0] if vectors else []
+        return (
+            self.context_for(query, note_budget, query_vector=vector),
+            self.chat_context(conversation, query, chat_budget, vector),
+        )
+
+    def chat_context(self, conversation: str, query: str, budget_tokens: int,
+                     query_vector: list[float] | None = None) -> str:
+        if budget_tokens <= 0:
+            return ""
+        terms = list(dict.fromkeys(tokenize(query)))[:24]
+        passages = {}
+        scores = defaultdict(float)
+        if terms:
+            match = " OR ".join(f'"{word}"' for word in terms)
+            rows = self._x(
+                "SELECT rowid, snippet(chat_fts, 1, '', '', ' … ', 48) FROM chat_fts "
+                "WHERE chat_fts MATCH ? AND conversation = ? ORDER BY rank, rowid DESC LIMIT 6",
+                (match, conversation),
+            )
+            for rank, (rowid, excerpt) in enumerate(rows, 1):
+                passages[rowid] = excerpt
+                scores[rowid] += 1 / (rank + 1)
+        if query_vector and self.llm:
+            rows = self._x(
+                "SELECT passage_id, vector FROM chat_vectors WHERE conversation = ? AND model = ?",
+                (conversation, self.llm.cfg.embed_model),
+            )
+            ranked = sorted(((cosine(query_vector, json.loads(v)), rowid) for rowid, v in rows), reverse=True)
+            for rank, (similarity, rowid) in enumerate(ranked[:6], 1):
+                if similarity < 0.35:
+                    break
+                if rowid not in passages:
+                    [(passages[rowid],)] = self._x("SELECT passage FROM chat_fts WHERE rowid = ?", (rowid,))
+                scores[rowid] += 1 / (rank + 1)
+        excerpts = []
+        for rowid in sorted(scores, key=scores.get, reverse=True):
+            entry = f"- {passages[rowid]}\n"
+            cost = approx_tokens(entry)
+            if cost <= budget_tokens and entry not in excerpts:
+                excerpts.append(entry)
+                budget_tokens -= cost
+                if len(excerpts) == 3:
+                    break
+        return "".join(excerpts)
 
     # ---------- access tracking + forgetting ----------
     def touch(self, names) -> None:
